@@ -855,6 +855,25 @@ def _scan_quoted_spans(text):
     return spans, problems
 
 
+def _source_quote_references(source_text):
+    """Map numbered writer references to complete, outer source quotations."""
+    source = str(source_text or "").strip()
+    spans, problems = _scan_quoted_spans(source)
+    if problems:
+        return {}
+    outer = [
+        (start, end) for _quoted, start, end in spans
+        if not any(other_start < start and other_end > end
+                   for _other, other_start, other_end in spans)
+    ]
+    # Editorial glosses still use the existing manual quotation path.
+    return {
+        f"[QUOTE_{index}]": source[start - 1:end + 1]
+        for index, (start, end) in enumerate(outer, 1)
+        if not re.search(r"\(\s*which is\b[^)]*\)", source[start:end], re.IGNORECASE)
+    }
+
+
 def _closest_source_quote_excerpt(source_text, quoted_words):
     """Return the closest same-length source word window for actionable feedback."""
     source = str(source_text or "")
@@ -1089,6 +1108,16 @@ def narration_quote_problems(source_text, narration):
         )),
     ]
 
+    source_spans, source_structure_problems = _scan_quoted_spans(source)
+    quoted_source_variants = [
+        _normalize_words(variant)
+        for source_quote, _start, _end in source_spans
+        for variant in (
+            source_quote,
+            re.sub(r"\(\s*which is\b[^)]*\)", " ", source_quote, flags=re.IGNORECASE),
+        )
+    ]
+
     for quoted_text, _start, _end in spans:
         quoted_words = _normalize_words(quoted_text)
         if not quoted_words:
@@ -1114,6 +1143,17 @@ def narration_quote_problems(source_text, narration):
             problems.append(
                 f'Direct quotation "{excerpt}" does not match consecutive source words exactly.'
                 f'{detail} Restore the exact WEBC wording; do not paraphrase words inside quotation marks.'
+            )
+
+        elif quoted_source_variants and not source_structure_problems and not any(
+            words[index:index + width] == quoted_words
+            for words in quoted_source_variants
+            for index in range(len(words) - width + 1)
+        ):
+            problems.append(
+                f'Direct quotation "{quoted_text[:120]}" occurs only outside '
+                'source quotation marks. Retell it as indirect narration '
+                'without quotation marks, preserving its meaning and attribution.'
             )
 
     problems.extend(
@@ -1885,6 +1925,17 @@ class ContentGenerator(
             "segment, and do NOT combine separate chronological events into a "
             "multi-scene montage. Showing one accurate, relevant part of the "
             "segment is sufficient.\n\n"
+            "For the chosen event, show the event itself when visually feasible, "
+            "not merely someone waiting for it or thinking about it. Preserve "
+            "essential circumstances from the SOURCE even if the narration is "
+            "compressed: show a dream as a dream, not a waking encounter. "
+            "Choose the story beat before the camera angle. When the story moves "
+            "to a new action or place, show that change rather than reusing an "
+            "earlier static tableau with a different camera. Give each visible "
+            "person a simple, compatible action and position; do not make one "
+            "character carry or lift multiple people when the event only involves "
+            "taking them along. Describe each person’s role in the action separately. "
+            "Avoid contradictory poses and overloaded staging.\n\n"
             "The assigned segment determines what the clip is about. "
             "Use the full narration and Scripture passage only to clarify "
             "who is involved, the biblical setting, and the order of events. "
@@ -1937,7 +1988,9 @@ class ContentGenerator(
             "Avoid straight ASCII apostrophes and quotation marks.\n\n"
             "Write a concise prompt for one continuous short shot. Identify "
             "the main subject, action, setting, atmosphere, and suitable "
-            "camera framing. Begin exactly with 'Style: realistic.' "
+            "camera framing. State a clear shot size or viewpoint, and make "
+            "the visible composition meaningfully different from the previous shot "
+            "when the same subjects recur. Begin exactly with 'Style: realistic.' "
             "Do not write narration, a stock-footage search query, or an "
             "explanation.\n\n"
             "VISUAL STYLE\n"
@@ -2046,6 +2099,16 @@ class ContentGenerator(
             "segment to appear in this one shot. A wrong actor or recipient is a "
             "failure only when the chosen scene actually assigns that moment to "
             "the wrong person.\n"
+            "If the chosen event is a visible encounter or action, merely waiting "
+            "for it is not depicting it. A dream can be illustrated from within "
+            "the dream, but an explicitly waking encounter contradicts a dream. "
+            "Read the actual prompt literally: identify who is doing what to whom. "
+            "Reject a physically incoherent pose or action, or a dream explicitly "
+            "shown as a waking encounter, even if the correct characters appear. "
+            "Do not reinterpret an incoherent prompt as its intended scene. If a "
+            "segment describes travel or arrival, a generic unrelated indoor pose "
+            "is not evidence of that event. A faithful alternative beat or meaningful "
+            "symbolic illustration still passes.\n"
             "When the chosen scene depicts speech, verify the speaker against "
             "the source passage's grammar, not merely the nearest person named "
             "in the sentence. For a chosen physical action, include enough of "
@@ -2218,17 +2281,13 @@ class ContentGenerator(
         for index, (segment, visual) in enumerate(zip(segments, visuals), start=1):
             if isinstance(visual, dict):
                 prompt = str(visual.get("search_query") or "").strip()
-                direction = str(visual.get("visual_direction") or "").strip()
             else:
                 prompt = str(visual or "").strip()
-                direction = ""
 
             entry = (
                 f"SEGMENT {index} NARRATION\n{segment}\n\n"
                 f"SEGMENT {index} VISUAL PROMPT\n{prompt}"
             )
-            if direction:
-                entry += f"\n\nSEGMENT {index} VISUAL DIRECTION\n{direction}"
             sequence.append(entry)
 
         return (
@@ -2279,7 +2338,16 @@ class ContentGenerator(
             "same action, pose, composition, and focal subject.\n\n"
             "Do not give a visual credit for an action that appears only in the "
             "narration or is merely implied by an unrelated setting. Judge what the "
-            "shot actually describes. However, because each clip is short, showing "
+            "shot actually describes, including who physically interacts with whom. "
+            "Flag physically incoherent staging and explicit source contradictions. "
+            "Do not credit travel or arrival to a generic pose with no meaningful "
+            "indication of the journey or destination. If the chosen encounter or action is replaced "
+            "by mere anticipation, or its essential circumstances are contradicted, "
+            "mark beat_is_represented=false and include a targeted finding unless "
+            "the prompt faithfully depicts another meaningful beat in the segment "
+            "without contradiction. A dream scene may depict the dream itself. "
+            "Do not credit an action that the prompt explicitly says has not happened. "
+            "However, because each clip is short, showing "
             "one meaningful action or moment from a multi-beat segment is sufficient; "
             "the other actions in that segment may be left for narration or neighboring "
             "clips. A contextual state such as remaining, staying, or living in a place "
@@ -2371,10 +2439,14 @@ class ContentGenerator(
         segments,
         visuals,
         feedback=None,
+        pair_start=0,
+        pair_stop=None,
     ):
-        """Build a focused comparison of every adjacent pair of visual prompts."""
+        """Build a focused comparison of the requested adjacent pairs."""
+        if pair_stop is None:
+            pair_stop = len(segments) - 1
         pairs = []
-        for index in range(len(segments) - 1):
+        for index in range(pair_start, pair_stop):
             left_visual = visuals[index]
             right_visual = visuals[index + 1]
             left_prompt = (
@@ -2403,7 +2475,7 @@ class ContentGenerator(
             + (
                 "YOUR PREVIOUS AUDIT RESPONSE WAS INCOMPLETE OR INVALID\n"
                 "Correct the following response-format problem and return a COMPLETE new audit. "
-                "Reassess EVERY adjacent pair, not just the one mentioned. Include every required "
+                "Reassess EVERY adjacent pair in this batch, not just the one mentioned. Include every required "
                 "description and boolean field for every pair, preserve the exact sequential pair "
                 "indices, and return valid JSON matching the schema. Do not omit fields or pairs.\n"
                 + str(feedback).strip()
@@ -2416,7 +2488,10 @@ class ContentGenerator(
             + scripture["translation"]
             + ")\n\nSOURCE PASSAGE\n"
             + str(scripture.get("text") or "").strip()
-            + "\n\nADJACENT VISUAL PAIRS IN EPISODE ORDER\n"
+            + f"\n\nADJACENT VISUAL PAIRS IN EPISODE ORDER\n"
+            + f"Return exactly {pair_stop - pair_start} entries for these pairs only: "
+            + ", ".join(f"{i + 1}-{i + 2}" for i in range(pair_start, pair_stop))
+            + ". Use the original segment indices, not batch-local numbering.\n\n"
             + "\n\n========================================\n\n".join(pairs)
             + "\n\nFOR EACH PAIR, COMPARE THESE SEPARATELY\n"
             "1. Are the two narration chunks expressing the same continuous story beat, "
@@ -2427,7 +2502,10 @@ class ContentGenerator(
             "4. Reduce each prompt to the image a viewer would see as a still frame: "
             "main subject(s), their visible pose/action, shot distance, camera viewpoint, "
             "and arrangement of foreground and background. Compare those visual features "
-            "directly, not just the wording.\n"
+            "directly, not just the wording. Do not invent a shot size or viewpoint "
+            "that the actual prompt does not establish. If framing is unspecified, "
+            "say so; do not credit an assumed camera change. A clearly different "
+            "visible subject arrangement or action can still provide meaningful variety.\n"
             "5. Decide whether both prompts use the same PRIMARY VISUAL TEMPLATE: the same "
             "kind of main subject in essentially the same pose/action, framed and arranged "
             "in essentially the same way. A different named location, room, wall, landscape, "
@@ -2464,7 +2542,7 @@ class ContentGenerator(
             "preserving the same characters, place, chronology, and narrated action; "
             "do not invent an event.\n\n"
             "RETURN EXACTLY ONE JSON OBJECT containing pair_reviews, with EXACTLY one entry "
-            "for every adjacent pair, in order. For pair N and N+1 include: left_segment_index "
+            "for every adjacent pair listed in this batch, in order. For pair N and N+1 include: left_segment_index "
             "(N), right_segment_index (N+1), left_visual_action (a short description of the "
             "left prompt's actual main action), right_visual_action (the right prompt's actual "
             "main action), left_visual_composition (the left prompt's main framing/focal "
@@ -2492,237 +2570,253 @@ class ContentGenerator(
         visuals,
     ):
         """Independently audit every adjacent pair, retrying incomplete reviewer replies."""
-        expected_pairs = max(0, len(segments) - 1)
-        if expected_pairs == 0:
-            return []
         if len(segments) != len(visuals):
             raise ContentGenerationError(
                 "Visual pair review requires exactly one visual per narration segment."
             )
 
-        review_feedback = None
-        review_round = 0
+        total_pairs = max(0, len(segments) - 1)
+        if not total_pairs:
+            return []
 
-        # A malformed or incomplete QA response is not an episode failure.
-        # Re-run the independent review with precise feedback until it returns
-        # a complete, structurally valid assessment. There is deliberately no
-        # attempt cap for this quality/reviewer-format retry.
-        while True:
-            prompt = self.build_visual_pairwise_review_prompt(
-                scripture,
-                segments,
-                visuals,
-                feedback=review_feedback,
+        # Keep each structured response small, even for long episodes.
+        # Adjacent pairs at batch boundaries are included exactly once.
+        findings = {}
+        pairs_per_batch = 3
+        for pair_start in range(0, total_pairs, pairs_per_batch):
+            pair_stop = min(pair_start + pairs_per_batch, total_pairs)
+            expected_set = {(i + 1, i + 2) for i in range(pair_start, pair_stop)}
+            expected_pairs = len(expected_set)
+            self.log(
+                f"Reviewing adjacent visual pairs {pair_start + 1}-{pair_start + 2} "
+                f"through {pair_stop}-{pair_stop + 1} ({expected_pairs} pairs)..."
             )
-            try:
-                response = self.llm.generate(
-                    prompt,
-                    response_format=VISUAL_PAIRWISE_VERIFICATION_SCHEMA,
+
+            review_feedback = None
+            review_round = 0
+
+            # A malformed or incomplete QA response is not an episode failure.
+            # Re-run the independent review with precise feedback until it returns
+            # a complete, structurally valid assessment. There is deliberately no
+            # attempt cap for this quality/reviewer-format retry.
+            while True:
+                prompt = self.build_visual_pairwise_review_prompt(
+                    scripture,
+                    segments,
+                    visuals,
+                    feedback=review_feedback,
+                    pair_start=pair_start,
+                    pair_stop=pair_stop,
                 )
-            except Exception as error:
-                # A genuine provider/runtime failure is different from an
-                # incomplete QA answer; let the existing job-level handler
-                # report infrastructure failures accurately.
-                raise ContentGenerationError(
-                    f"Adjacent visual-pair review could not run: {error}"
-                ) from error
-
-            try:
-                verdict = self.parse_direction(response)
-                if not isinstance(verdict, dict) or not isinstance(verdict.get("pair_reviews"), list):
+                try:
+                    response = self.llm.generate(
+                        prompt,
+                        response_format=VISUAL_PAIRWISE_VERIFICATION_SCHEMA,
+                    )
+                except Exception as error:
+                    # A genuine provider/runtime failure is different from an
+                    # incomplete QA answer; let the existing job-level handler
+                    # report infrastructure failures accurately.
                     raise ContentGenerationError(
-                        "Adjacent visual-pair review did not return pair_reviews."
-                    )
+                        f"Adjacent visual-pair review could not run: {error}"
+                    ) from error
 
-                raw_pairs = verdict["pair_reviews"]
-                if len(raw_pairs) != expected_pairs:
-                    raise ContentGenerationError(
-                        "Adjacent visual-pair review must assess every neighboring pair exactly once."
-                    )
-
-                findings_by_segment = {}
-                seen_pairs = set()
-
-                def _normalize_review_description(value):
-                    return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
-
-                for item in raw_pairs:
-                    if not isinstance(item, dict):
+                try:
+                    verdict = self.parse_direction(response)
+                    if not isinstance(verdict, dict) or not isinstance(verdict.get("pair_reviews"), list):
                         raise ContentGenerationError(
-                            "Adjacent visual-pair review returned a malformed pair assessment."
+                            "Adjacent visual-pair review did not return pair_reviews."
                         )
 
-                    left_index = item.get("left_segment_index")
-                    right_index = item.get("right_segment_index")
-                    if (
-                        isinstance(left_index, bool)
-                        or isinstance(right_index, bool)
-                        or not isinstance(left_index, int)
-                        or not isinstance(right_index, int)
-                        or right_index != left_index + 1
-                        or left_index < 1
-                        or right_index > len(segments)
-                        or (left_index, right_index) in seen_pairs
-                    ):
+                    raw_pairs = verdict["pair_reviews"]
+                    if len(raw_pairs) != expected_pairs:
                         raise ContentGenerationError(
-                            "Adjacent visual-pair review returned invalid or duplicate segment indices."
-                        )
-                    seen_pairs.add((left_index, right_index))
-
-                    description_fields = (
-                        "left_visual_action",
-                        "right_visual_action",
-                        "left_visual_composition",
-                        "right_visual_composition",
-                    )
-                    if any(
-                        not isinstance(item.get(field), str) or not item[field].strip()
-                        for field in description_fields
-                    ):
-                        raise ContentGenerationError(
-                            f"Adjacent visual-pair review omitted a non-empty action or composition description for pair {left_index}-{right_index}."
+                            f"Expected {expected_pairs} pair assessments, received {len(raw_pairs)}. "
+                            f"Required pairs: {sorted(expected_set)}."
                         )
 
-                    boolean_fields = (
-                        "narrated_beats_are_distinct",
-                        "same_primary_action",
-                        "same_primary_composition",
-                        "same_primary_visual_template",
-                        "camera_composition_changes",
-                        "differences_only_setting_or_background",
-                        "adds_meaningful_difference",
-                        "materially_repetitive",
-                    )
-                    if any(not isinstance(item.get(field), bool) for field in boolean_fields):
-                        raise ContentGenerationError(
-                            f"Adjacent visual-pair review omitted a required boolean for pair {left_index}-{right_index}."
-                        )
+                    findings_by_segment = {}
+                    seen_pairs = set()
 
-                    left_prompt = str(
-                        (visuals[left_index - 1] or {}).get("search_query", "")
-                        if isinstance(visuals[left_index - 1], dict)
-                        else visuals[left_index - 1] or ""
-                    )
-                    right_prompt = str(
-                        (visuals[right_index - 1] or {}).get("search_query", "")
-                        if isinstance(visuals[right_index - 1], dict)
-                        else visuals[right_index - 1] or ""
-                    )
-                    explicit_composition_change = _has_clear_composition_change(
-                        left_prompt,
-                        right_prompt,
-                    )
-                    camera_composition_changes = (
-                        item["camera_composition_changes"]
-                        or explicit_composition_change
-                    )
-                    same_action_and_composition_without_delta = (
-                        item["same_primary_action"]
-                        and item["same_primary_composition"]
-                        and not item["adds_meaningful_difference"]
-                        and not camera_composition_changes
-                    )
-                    identical_action_description = (
-                        _normalize_review_description(item["left_visual_action"])
-                        and _normalize_review_description(item["left_visual_action"])
-                        == _normalize_review_description(item["right_visual_action"])
-                    )
-                    identical_composition_description = (
-                        _normalize_review_description(item["left_visual_composition"])
-                        and _normalize_review_description(item["left_visual_composition"])
-                        == _normalize_review_description(item["right_visual_composition"])
-                    )
-                    repeated_descriptions_without_delta = (
-                        identical_action_description
-                        and identical_composition_description
-                        and not item["adds_meaningful_difference"]
-                        and not camera_composition_changes
-                    )
-                    # A continuous narration beat does not excuse replaying the same
-                    # camera shot. If action and composition are unchanged, the later
-                    # clip must switch angle/framing/focal view while preserving the
-                    # same event. The model's distinct-beat flag is diagnostic only.
-                    same_visual_template_without_reframe = (
-                        item["same_primary_visual_template"]
-                        and not camera_composition_changes
-                    )
-                    setting_only_repeats_same_template = (
-                        item["differences_only_setting_or_background"]
-                        and item["same_primary_visual_template"]
-                        and not camera_composition_changes
-                    )
-                    materially_repetitive = (
-                        same_visual_template_without_reframe
-                        or setting_only_repeats_same_template
-                        or same_action_and_composition_without_delta
-                        or repeated_descriptions_without_delta
-                        or (
-                            item["materially_repetitive"]
-                            and item["same_primary_action"]
+                    def _normalize_review_description(value):
+                        return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+
+                    for item in raw_pairs:
+                        if not isinstance(item, dict):
+                            raise ContentGenerationError(
+                                "Adjacent visual-pair review returned a malformed pair assessment."
+                            )
+
+                        left_index = item.get("left_segment_index")
+                        right_index = item.get("right_segment_index")
+                        if (
+                            isinstance(left_index, bool)
+                            or isinstance(right_index, bool)
+                            or not isinstance(left_index, int)
+                            or not isinstance(right_index, int)
+                            or right_index != left_index + 1
+                            or (left_index, right_index) not in expected_set
+                            or (left_index, right_index) in seen_pairs
+                        ):
+                            raise ContentGenerationError(
+                                f"Invalid or duplicate pair {left_index}-{right_index}. "
+                                f"Required pairs: {sorted(expected_set)}."
+                            )
+                        seen_pairs.add((left_index, right_index))
+
+                        description_fields = (
+                            "left_visual_action",
+                            "right_visual_action",
+                            "left_visual_composition",
+                            "right_visual_composition",
+                        )
+                        if any(
+                            not isinstance(item.get(field), str) or not item[field].strip()
+                            for field in description_fields
+                        ):
+                            raise ContentGenerationError(
+                                f"Adjacent visual-pair review omitted a non-empty action or composition description for pair {left_index}-{right_index}."
+                            )
+
+                        boolean_fields = (
+                            "narrated_beats_are_distinct",
+                            "same_primary_action",
+                            "same_primary_composition",
+                            "same_primary_visual_template",
+                            "camera_composition_changes",
+                            "differences_only_setting_or_background",
+                            "adds_meaningful_difference",
+                            "materially_repetitive",
+                        )
+                        if any(not isinstance(item.get(field), bool) for field in boolean_fields):
+                            raise ContentGenerationError(
+                                f"Adjacent visual-pair review omitted a required boolean for pair {left_index}-{right_index}."
+                            )
+
+                        left_prompt = str(
+                            (visuals[left_index - 1] or {}).get("search_query", "")
+                            if isinstance(visuals[left_index - 1], dict)
+                            else visuals[left_index - 1] or ""
+                        )
+                        right_prompt = str(
+                            (visuals[right_index - 1] or {}).get("search_query", "")
+                            if isinstance(visuals[right_index - 1], dict)
+                            else visuals[right_index - 1] or ""
+                        )
+                        explicit_composition_change = _has_clear_composition_change(
+                            left_prompt,
+                            right_prompt,
+                        )
+                        camera_composition_changes = (
+                            item["camera_composition_changes"]
+                            or explicit_composition_change
+                        )
+                        same_action_and_composition_without_delta = (
+                            item["same_primary_action"]
                             and item["same_primary_composition"]
                             and not item["adds_meaningful_difference"]
                             and not camera_composition_changes
                         )
-                    )
+                        identical_action_description = (
+                            _normalize_review_description(item["left_visual_action"])
+                            and _normalize_review_description(item["left_visual_action"])
+                            == _normalize_review_description(item["right_visual_action"])
+                        )
+                        identical_composition_description = (
+                            _normalize_review_description(item["left_visual_composition"])
+                            and _normalize_review_description(item["left_visual_composition"])
+                            == _normalize_review_description(item["right_visual_composition"])
+                        )
+                        repeated_descriptions_without_delta = (
+                            identical_action_description
+                            and identical_composition_description
+                            and not item["adds_meaningful_difference"]
+                            and not camera_composition_changes
+                        )
+                        # A continuous narration beat does not excuse replaying the same
+                        # camera shot. If action and composition are unchanged, the later
+                        # clip must switch angle/framing/focal view while preserving the
+                        # same event. The model's distinct-beat flag is diagnostic only.
+                        same_visual_template_without_reframe = (
+                            item["same_primary_visual_template"]
+                            and not camera_composition_changes
+                        )
+                        setting_only_repeats_same_template = (
+                            item["differences_only_setting_or_background"]
+                            and item["same_primary_visual_template"]
+                            and not camera_composition_changes
+                        )
+                        materially_repetitive = (
+                            same_visual_template_without_reframe
+                            or setting_only_repeats_same_template
+                            or same_action_and_composition_without_delta
+                            or repeated_descriptions_without_delta
+                            or (
+                                item["materially_repetitive"]
+                                and item["same_primary_action"]
+                                and item["same_primary_composition"]
+                                and not item["adds_meaningful_difference"]
+                                and not camera_composition_changes
+                            )
+                        )
 
+                        self.log(
+                            f"Visual pair {left_index}-{right_index} audit: "
+                            f"left action='{item['left_visual_action']}', "
+                            f"right action='{item['right_visual_action']}', "
+                            f"left composition='{item['left_visual_composition']}', "
+                            f"right composition='{item['right_visual_composition']}', "
+                            f"distinct beats={item['narrated_beats_are_distinct']}, "
+                            f"same action={item['same_primary_action']}, "
+                            f"same composition={item['same_primary_composition']}, "
+                            f"same visual template={item['same_primary_visual_template']}, "
+                            f"camera composition changes={item['camera_composition_changes']}, "
+                            f"setting/background only={item['differences_only_setting_or_background']}, "
+                            f"explicit camera change={explicit_composition_change}, "
+                            f"meaningful difference={item['adds_meaningful_difference']}, "
+                            f"material repetition={materially_repetitive}."
+                        )
+
+                        if materially_repetitive:
+                            issue = str(item.get("issue") or "").strip()
+                            if not issue:
+                                issue = (
+                                    f"Segment {right_index} repeats essentially the same shot as segment "
+                                    f"{left_index}. Even if the narration continues the same moment, "
+                                    "the later clip needs a clearly different camera composition."
+                                )
+                            focus = str(item.get("suggested_focus") or "").strip()
+                            if not focus:
+                                focus = (
+                                    f"Keep the same supported story moment in segment {right_index}, but "
+                                    "change the camera angle, shot distance, viewpoint, or focal subject "
+                                    "clearly from the preceding clip. Do not invent a new action or event."
+                                )
+                            findings_by_segment[right_index] = {
+                                "segment_index": right_index,
+                                "issue": issue,
+                                "suggested_focus": focus,
+                            }
+
+                    if seen_pairs != expected_set:
+                        raise ContentGenerationError(
+                            f"Adjacent visual-pair review did not cover required pairs {sorted(expected_set)} exactly once."
+                        )
+
+                    findings.update(findings_by_segment)
+                    break
+
+                except ContentGenerationError as error:
+                    review_round += 1
+                    review_feedback = str(error)
                     self.log(
-                        f"Visual pair {left_index}-{right_index} audit: "
-                        f"left action='{item['left_visual_action']}', "
-                        f"right action='{item['right_visual_action']}', "
-                        f"left composition='{item['left_visual_composition']}', "
-                        f"right composition='{item['right_visual_composition']}', "
-                        f"distinct beats={item['narrated_beats_are_distinct']}, "
-                        f"same action={item['same_primary_action']}, "
-                        f"same composition={item['same_primary_composition']}, "
-                        f"same visual template={item['same_primary_visual_template']}, "
-                        f"camera composition changes={item['camera_composition_changes']}, "
-                        f"setting/background only={item['differences_only_setting_or_background']}, "
-                        f"explicit camera change={explicit_composition_change}, "
-                        f"meaningful difference={item['adds_meaningful_difference']}, "
-                        f"material repetition={materially_repetitive}."
+                        f"Adjacent visual-pair review response was incomplete or invalid "
+                        f"on round {review_round} ({review_feedback}); requesting a complete "
+                        "replacement audit for this batch without failing the episode..."
                     )
+                    continue
 
-                    if materially_repetitive:
-                        issue = str(item.get("issue") or "").strip()
-                        if not issue:
-                            issue = (
-                                f"Segment {right_index} repeats essentially the same shot as segment "
-                                f"{left_index}. Even if the narration continues the same moment, "
-                                "the later clip needs a clearly different camera composition."
-                            )
-                        focus = str(item.get("suggested_focus") or "").strip()
-                        if not focus:
-                            focus = (
-                                f"Keep the same supported story moment in segment {right_index}, but "
-                                "change the camera angle, shot distance, viewpoint, or focal subject "
-                                "clearly from the preceding clip. Do not invent a new action or event."
-                            )
-                        findings_by_segment[right_index] = {
-                            "segment_index": right_index,
-                            "issue": issue,
-                            "suggested_focus": focus,
-                        }
-
-                expected_set = {
-                    (index, index + 1)
-                    for index in range(1, len(segments))
-                }
-                if seen_pairs != expected_set:
-                    raise ContentGenerationError(
-                        "Adjacent visual-pair review did not cover every neighboring pair exactly once."
-                    )
-
-                return [findings_by_segment[index] for index in sorted(findings_by_segment)]
-
-            except ContentGenerationError as error:
-                review_round += 1
-                review_feedback = str(error)
-                self.log(
-                    f"Adjacent visual-pair review response was incomplete or invalid "
-                    f"on round {review_round} ({review_feedback}); requesting a complete "
-                    "replacement audit without failing the episode..."
-                )
-                continue
+        return [findings[index] for index in sorted(findings)]
 
 
     def verify_visual_sequence(
@@ -2940,43 +3034,21 @@ class ContentGenerator(
 
         This is a separate, final call after the visuals are written, so
         it never competes with visual direction and has no way to touch
-        a single spoken word or visual. It reads the passage and the
-        finished narration and returns only metadata.
+        a single spoken word or visual. It reads the supplied passage and returns only metadata.
         """
         channel = self.channel_config.get("channel", {})
         name = str(channel.get("name", "Hear His Voice"))
-        description = str(channel.get("description", ""))
-
-        full_telling = "\n".join(
-            f"{position + 1}. {text}"
-            for position, text in enumerate(segments)
-        )
-
         prompt = (
             "You are the show-runner for \""
             + name
             + "\", a short-form channel that lets Scripture speak "
             "for itself.\n\n"
             "CRITICAL - YOU DO NOT WRITE THE SCRIPTURE\n"
-            "The passage below is the exact "
-            + scripture["translation"]
-            + " text, and it is the authority for this episode. Never "
-            "generate, paraphrase, rewrite, summarise, expand, correct, "
-            "or invent any part of the passage or the narration, and do "
-            "not echo them back. Return only the title, summary, and "
-            "mood described below.\n\n"
-            "CHANNEL DESCRIPTION\n"
-            + description
-            + "\n\nSCRIPTURE REFERENCE\n"
-            + scripture["reference"]
-            + " ("
-            + scripture["translation"]
-            + ")\n\n"
-            "THE PASSAGE\n"
+            "The supplied passage is the sole factual source. Read it as a "
+            "self-contained excerpt, not a cue to recall the wider Bible story. "
+            "Return metadata only.\n\n"
+            "SOURCE PASSAGE (ONLY FACTUAL SOURCE)\n"
             + str(scripture.get("text") or "").strip()
-            + "\n\n"
-            "THE FIXED NARRATION\n"
-            + full_telling
             + "\n\n"
             "TITLE RULES\n"
             "The title must be clear, factual, recognizable, and about what "
@@ -3018,54 +3090,22 @@ class ContentGenerator(
             "the text.\n"
             "- Do NOT include the Scripture reference. It is added to the "
             "title automatically; do not repeat it yourself.\n"
-            "Example - the passage below opens Matthew's genealogy of "
-            "Jesus. A correct title is \"The Genealogy of Jesus Christ\". "
-            "A WRONG title is \"Genealogy of Light\", which invents a "
-            "symbol the passage never mentions.\n\n"
+            "\n"
             "SUMMARY RULES\n"
-            "Write a short, natural, high-level overview for the episode "
-            "description, based on the entire passage. A summary is not a second "
-            "narration: capture the central point in a few plain words rather "
-            "than retelling the events. The ideal is usually ONE concise sentence "
-            "that tells viewers what the passage is mainly about.\n"
-            "- Identify the central event or connected storyline and its key "
-            "meaningful outcome. Mention another storyline only when it is "
-            "essential to understanding the passage; combine connected events "
-            "into the main idea instead of listing actions in sequence.\n"
-            "- Prefer a simple high-level statement over a detailed account. "
-            "Leave secondary actions, transitions, explanations, and supporting "
-            "details to the narration. Do not try to mention every important "
-            "moment just because it appears in the passage.\n"
-            "- Use a second sentence only when one sentence would make genuinely "
-            "distinct central storylines unclear or misleading. This is a natural "
-            "writing preference, NOT a word, character, or sentence-count limit. "
-            "Do not pad or expand the summary to cover the narration's details.\n"
-            "- When the passage shifts between different people or groups, "
-            "identify the key action of each group when needed to keep the "
-            "overview accurate. Keep every subject, action, and result "
-            "correctly attributed; never assign one group's actions to "
-            "another.\n"
-            "- Use names, descriptions, and commonly accepted biblical "
-            "terms when the passage and its context clearly identify the "
-            "person or group. Do not invent a specific identity that the "
-            "text and context do not support.\n"
-            "- Do NOT repeat or restate the title, and do not reuse the "
-            "title's distinctive wording.\n"
-            "- Do NOT include the Scripture reference. It is already in "
-            "the title.\n"
-            "- Do NOT interpret, and do not add any claim the passage does "
-            "not state. Report the content; do not explain its theology.\n"
-            "- Use typographic punctuation in the title and summary: ’ for "
-            "apostrophes, “…” for double quotations, and ‘…’ for single or "
-            "nested quotations. Do not use straight ASCII apostrophes or "
-            "quotation marks.\n"
-            "- Include enough context to make the central story understandable, "
-            "but leave secondary details, repeated actions, and step-by-step "
-            "transitions to the narration. Do not reproduce the narration in "
-            "compressed form or restate each sentence. Use as many complete "
-            "sentences as the story genuinely needs, with a clear finished "
-            "ending. There is no fixed length limit, but concision is preferred "
-            "over exhaustive retelling.\n\n"
+            "- Read the source from its first sentence through its last. Identify "
+            "the main events and what is already true at the opening. Summarize "
+            "only what this excerpt actually reports. Never fill in an earlier "
+            "journey, warning, or event from memory.\n"
+            "- Preserve who did what, the direction of travel, event order, and "
+            "the difference between a message and an action. If a journey starts "
+            "in one place and ends in another, do not reverse them. Do not imply "
+            "that one event caused another unless the source establishes that link.\n"
+            "- Use one concise, natural sentence, or two if distinct storylines "
+            "need them. Prefer separate clauses or sentences to a misleading causal "
+            "link. Omit secondary details; never invent details to connect events.\n"
+            "- Add useful information beyond the title. Necessary names and event "
+            "terms may recur. No Scripture reference or theological commentary. "
+            "Finish the sentence naturally. Use curly quotation marks and apostrophes.\n\n"
             "FINAL OUTPUT\n"
             "Return exactly one object with three fields, and nothing "
             "else:\n"
@@ -3108,26 +3148,15 @@ class ContentGenerator(
         """Build one independent review of the title and summary as a pair."""
         channel = self.channel_config.get("channel", {})
         name = str(channel.get("name", "Hear His Voice"))
-        full_telling = "\n".join(
-            f"{position + 1}. {text}"
-            for position, text in enumerate(segments)
-        )
-
         return (
             "You are the independent metadata quality reviewer for \""
             + name
             + "\". Review the episode title and summary against the complete "
-            "Scripture passage and finished narration. Evaluate the two fields "
+            "source passage alone. Evaluate the two fields "
             "separately, while also checking that they complement rather than "
             "repeat one another. Mood is not part of this review.\n\n"
-            "SCRIPTURE REFERENCE\n"
-            + scripture["reference"]
-            + " ("
-            + scripture["translation"]
-            + ")\n\nSOURCE PASSAGE\n"
+            "SOURCE PASSAGE (ONLY FACTUAL SOURCE)\n"
             + str(scripture.get("text") or "").strip()
-            + "\n\nFINISHED NARRATION\n"
-            + full_telling
             + "\n\nPROPOSED TITLE (the code adds the Scripture reference separately)\n"
             + str(title or "").strip()
             + "\n\nPROPOSED SUMMARY\n"
@@ -3149,72 +3178,28 @@ class ContentGenerator(
             "and event, when a more natural subject-action title is available. "
             "Reject only a material inaccuracy, unsupported claim, or a title "
             "that is genuinely too vague or unnatural to identify the episode.\n\n"
-            "SUMMARY REVIEW\n"
-            "Set summary_passes=true when the summary is a clear, natural, "
-            "factually supported HIGH-LEVEL overview of the passage's central "
-            "event or connected storyline. It should add useful information "
-            "beyond the title, not merely restate it. The desired style is short "
-            "and sweet: usually ONE concise sentence that communicates the main "
-            "point without walking through the events. Prefer a simple central "
-            "idea and meaningful outcome over a list of actions, secondary "
-            "details, or chronological transitions. Use a second sentence only "
-            "when genuinely distinct central storylines cannot be conveyed "
-            "clearly in one. If the summary could be substantially simplified "
-            "without losing the passage's central point, mark it for revision. "
-            "This is a qualitative writing standard, NOT a word, character, or "
-            "sentence-count limit; do not enforce a numeric cutoff. A concise "
-            "summary may omit secondary actions, details, and long quotations. "
-            "Do not require every event or line of the passage, and do not treat "
-            "ordinary high-level compression as a material omission. Accept "
-            "valid biblical terminology, including Magi where appropriate. "
-            "Reject unsupported details, theological interpretation not stated "
-            "in the text, or a summary so generic that it is not useful. It must "
-            "be a complete, coherent description with a finished ending; reject "
-            "visibly truncated output or an unfinished final clause. "
-            "Subject/action attribution is evaluated separately in "
-            "summary_attribution_passes.\n\n"
-            "SUMMARY ATTRIBUTION REVIEW (CHECK ONLY CLAIMS THE SUMMARY ACTUALLY MAKES)\n"
-            "Set summary_attribution_passes=false ONLY when the summary clearly "
-            "assigns an action, warning, spoken message, journey, destination, "
-            "or outcome to the wrong person or group. Check the meaning of each "
-            "clause in context, not just its nearest grammatical subject. "
-            "Distinguish the person who receives a message from the person who "
-            "delivers or speaks it: for example, 'Joseph received a message "
-            "from an angel' correctly makes Joseph the recipient and the angel "
-            "the messenger; it does NOT claim Joseph spoke the message. Likewise, "
-            "'the angel warned Joseph to flee' correctly makes the angel the "
-            "speaker and Joseph the recipient of the instruction. Do not treat "
-            "the words inside an embedded quotation as an action performed by "
-            "the grammatical subject of the surrounding clause. For example, "
-            "'Joseph received the angel's message: [quoted instruction]' does "
-            "not attribute the instruction to Joseph. Treat a prophecy or "
-            "fulfillment clause as an outcome/context, not as words spoken by "
-            "the people experiencing that fulfillment. If the summary says a "
-            "family remained in a place, that does not mean the family spoke "
-            "the prophecy associated with the event. Attribute quoted prophetic "
-            "words to the speaker identified by the source only when the summary "
-            "itself makes a claim about who spoke them.\n"
-            "Evaluate only actions and claims actually stated or clearly implied "
-            "by the summary. Do NOT require the summary to list all source "
-            "actions, all source actors, every outcome, or the full wording of "
-            "any quotation; coverage belongs to summary_passes and concise "
-            "summaries necessarily omit details. Do not fail because a source "
-            "action or quotation is absent. If a summary's wording is compressed "
-            "but its intended actor/recipient is clear and supported, pass it. "
-            "Fail only for a clear, material misattribution or unsupported claim. "
-            "When failing, identify the exact phrase, who it appears to assign "
-            "the action to, and who actually performs or receives it according "
-            "to the source.\n\n"
-            "SHARED RULES\n"
-            "Use the whole passage, not only its opening or ending. The source "
-            "passage is authoritative; the narration is a faithful retelling "
-            "that may naturally paraphrase it. Do not demand that metadata "
-            "repeat the source wording. Do not reject reasonable stylistic "
-            "choices, synonymous wording, or accepted biblical terms. Be "
-            "practical rather than perfectionistic: pass a good, accurate, "
-            "useful title or summary. Fail only when there is a clear, "
-            "meaningful problem. The Scripture reference is appended to the "
-            "title by code and should not be included in the proposed title.\n\n"
+            "SUMMARY REVIEW - FACTS FIRST\n"
+            "Before deciding, compare each claim in the proposed summary with "
+            "the source text. Identify internally the actor, action, origin, "
+            "destination, order, and outcome of each stated event where relevant. "
+            "An event is not supported merely because it belongs to the wider "
+            "biblical story. An existing location does not establish a new journey "
+            "to that location. Reject a reversed journey, imported event, or "
+            "unsupported cause-and-effect link, even if the rest is correct. "
+            "Set summary_passes=false for such an error and identify the wrong "
+            "claim and the actual source event in summary_issues.\n"
+            "Pass an accurate, concise, useful overview that adds information "
+            "beyond the title, with a complete ending. One or two natural "
+            "sentences are usually sufficient. Accept faithful paraphrasing, "
+            "familiar biblical terms, and omission of secondary details. Do not "
+            "require exhaustive coverage or penalize necessary shared vocabulary.\n\n"
+            "SUMMARY ATTRIBUTION REVIEW\n"
+            "Independently check the summary's actual claims. Set "
+            "summary_attribution_passes=false if any materially wrong actor, "
+            "recipient, messenger, action, destination, or outcome is asserted. "
+            "Do not invent an attribution issue from an omitted detail. Clear "
+            "pronouns and reasonable compression are fine. A summary may fail "
+            "factual review even if attribution is correct.\n\n"
             "RETURN exactly one JSON object with six fields: title_passes "
             "(boolean), title_issues (string), summary_passes (boolean), "
             "summary_issues (string), summary_attribution_passes (boolean), "
@@ -3331,10 +3316,6 @@ class ContentGenerator(
         """Request replacements only for metadata fields that failed review."""
         channel = self.channel_config.get("channel", {})
         name = str(channel.get("name", "Hear His Voice"))
-        full_telling = "\n".join(
-            f"{position + 1}. {text}"
-            for position, text in enumerate(segments)
-        )
         failed_fields = set(failed_fields)
         requested = []
         if "title" in failed_fields:
@@ -3379,14 +3360,8 @@ class ContentGenerator(
             + "\" after an independent review found specific problems. "
             "Correct only the rejected field(s); preserve every approved "
             "field exactly as instructed.\n\n"
-            "SCRIPTURE REFERENCE\n"
-            + scripture["reference"]
-            + " ("
-            + scripture["translation"]
-            + ")\n\nSOURCE PASSAGE\n"
+            "SOURCE PASSAGE (ONLY FACTUAL SOURCE)\n"
             + str(scripture.get("text") or "").strip()
-            + "\n\nFINISHED NARRATION\n"
-            + full_telling
             + "\n\nCURRENT TITLE\n"
             + str(title or "").strip()
             + "\n\nCURRENT SUMMARY\n"
@@ -3398,8 +3373,10 @@ class ContentGenerator(
             + "\n\nFIELDS TO REPAIR\n"
             + "\n".join(f"- {item}" for item in requested)
             + "\n\nRULES\n"
-            "Use the entire passage and narration. Be accurate, concrete, and "
-            "natural. Do not invent details, add theological interpretation, "
+            "Use only the supplied passage as the factual authority. Do not "
+            "import events from earlier or later verses, "
+            "turn an initial situation into a new event, reverse a journey, or invent causal connections. "
+            "Be accurate, concrete, and natural. Do not invent details, add theological interpretation, "
             "or include the Scripture reference in the title. Commonly accepted "
             "biblical terminology, including Magi when appropriate, is valid. "
             "Do not force the title to list every event. The summary should "
@@ -3894,35 +3871,25 @@ class ContentGenerator(
             )
         )
 
-        # Put the source's actual direct-speech spans in a separate copy
-        # reference. The full passage remains authoritative; this simply makes
-        # exact quotations easier for the writer to reproduce without
-        # accidentally paraphrasing them while rewriting surrounding prose.
+        # The writer chooses where to quote; Python supplies the exact words.
         source_text = str(scripture.get("text") or "").strip()
-        source_quote_spans, _source_quote_problems = _scan_quoted_spans(source_text)
-        outer_source_quotes = [
-            (quoted, start, end)
-            for quoted, start, end in source_quote_spans
-            if not any(
-                other_start < start and other_end > end
-                for _other, other_start, other_end in source_quote_spans
-            )
-        ]
+        quote_references = _source_quote_references(source_text)
         source_quotes_section = ""
-        if outer_source_quotes:
+        if quote_references:
             source_quotes_section = (
-                "VERBATIM SOURCE QUOTATIONS - EXACT COPY REFERENCES\n"
-                "These are the source's quoted speech spans, copied directly "
-                "from the authoritative passage. They are optional to use, "
-                "not a requirement to quote every speech. If you use one as "
-                "direct speech, copy the complete selected sentence(s) exactly "
-                "as shown, preserving every word and its order. Never shorten, "
-                "modernize, or paraphrase wording inside quotation marks. If "
-                "you want to retell only part of a saying, paraphrase that part "
-                "outside quotation marks instead.\n\n"
+                "VERBATIM SOURCE QUOTATIONS - INSERT BY REFERENCE\n"
+                "For a complete quoted span below, write its [QUOTE_n] reference "
+                "in the narration instead of typing its words. Do not enclose a "
+                "reference in quotation marks; it already includes them. Python "
+                "will insert the exact source wording, including nested quotes. "
+                "Choose references for the relevant sayings, in story order, and "
+                "write your own natural transitions and attribution around them. "
+                "Do not invent references or quote only a fragment. If selecting "
+                "complete sentences from a longer span, copy those sentences "
+                "exactly or retell the meaning outside quotes.\n\n"
                 + "\n\n".join(
-                    f"SOURCE QUOTATION {index}:\n{quoted}"
-                    for index, (quoted, _start, _end) in enumerate(outer_source_quotes, 1)
+                    f"{reference}: {quoted}"
+                    for reference, quoted in quote_references.items()
                 )
             )
 
@@ -3968,7 +3935,15 @@ class ContentGenerator(
             "than one person. Account for the important claims and events "
             "from the opening of the passage through its ending; do not "
             "skip an opening statement, identity claim, or stated purpose "
-            "just to begin with a later or more familiar event. "
+            "just to begin with a later or more familiar event. If the passage "
+            "begins with an unresolved pronoun, preserve that person's action and "
+            "its consequence; a neutral description or reasonable contextual "
+            "identification is fine. Do not invent a preceding event or transfer "
+            "the action to a different person. Preserve the "
+            "source's material reasons for quantities and decisions, the essential circumstances "
+            "of encounters (including dreams), and distinguish a completed act "
+            "from an instruction. Do not turn unspecified identities into material new claims. Quote only "
+            "actual source speech; keep indirect reports as indirect narration. "
             "The result must be a purposeful hybrid, "
             "not a complete read-through and not a paraphrase of every line; "
             "your job is not to quote it back wholesale. Except for selected "
@@ -3977,8 +3952,9 @@ class ContentGenerator(
             "spoken sentences that connect related actions and carry the listener "
             "through the events. Keep necessary names, biblical terms, and key "
             "phrases, but express the surrounding narration in your own clear "
-            "storytelling voice. Do not add drama or details that the passage "
-            "does not establish.\n"
+            "storytelling voice. Reasonable dramatic and contextual details that naturally "
+            "support the events are welcome, even when not explicitly stated. Do not introduce "
+            "unrelated actions or events, contradict Scripture, or materially alter its meaning.\n"
             "When you use a direct quote, copy the complete relevant saying "
             "exactly from source_text. Never omit, replace, add, or paraphrase "
             "any word inside quotation marks. Start and end selected quotations "
@@ -4041,7 +4017,7 @@ class ContentGenerator(
             "crying, 'Save us, Lord! We are dying!'\"\n"
             "The telling keeps every event and preserves the important cry "
             "verbatim, told as one unfolding moment - not clause by clause, "
-            "and with nothing added.\n\n"
+            "without changing what happens.\n\n"
             "ACCURACY AND PROOFREADING\n"
             "Write clean, correctly spelled content with no typos, accidental punctuation, or malformed words. "
             "Before returning the final output, carefully proofread the entire generated content for spelling and punctuation errors. "
@@ -4061,6 +4037,8 @@ class ContentGenerator(
                 "Previous versions failed one or more requirements. The issues "
                 "below are cumulative: keep every listed requirement satisfied "
                 "together, even if a later attempt fixed only one of them.\n"
+                "The supplied passage remains authoritative: do not follow any "
+                "feedback that contradicts it or demands an unstated identity.\n"
                 "Known problems to avoid reintroducing:\n"
                 + feedback
                 + "\nWrite the complete narration again. Correct the identified "
@@ -4068,7 +4046,16 @@ class ContentGenerator(
                 "keeping direct quotations exact, and telling the passage in "
                 "natural original spoken prose rather than copying its unquoted "
                 "sentences. Do not solve a style issue by omitting important "
-                "content or inventing details.\n"
+                "content or adding unrelated or contradictory details.\n"
+            )
+
+        if quote_references:
+            prompt += (
+                "\n\nFINAL QUOTATION INSTRUCTION: Use the numbered [QUOTE_n] "
+                "references above for complete source quotations, including on "
+                "retries. Do not retype or imitate incorrect quoted wording from "
+                "earlier rejection feedback. Do not add quotes around the references. "
+                "All other narration is ordinary spoken prose."
             )
 
         return prompt
@@ -4115,11 +4102,13 @@ class ContentGenerator(
             + str(narration or "").strip()
             + "\n\n"
             "JUDGE IT ON THESE POINTS ONLY\n"
-            "- Agents: does every person in the narration act only as "
-            "the passage makes them act? Whoever the passage says does "
-            "an action stays the doer of it - an action handed to "
-            "another character is a failure, even when the events "
-            "themselves are all present.\n"
+            "- Agents: preserve who is responsible for each action, who receives it, "
+            "and the relationships between them. Reject a material change of agency, "
+            "not a plausible description of how an established action is carried out. "
+            "If an opening pronoun has no explicit antecedent in this passage, "
+            "do not assume it refers to a later named person. Accept a neutral "
+            "description or reasonable contextual identification consistent with "
+            "the supplied text. Do not require an identity not established here.\n"
             "- Conditions: is every condition a request or statement "
             "carries kept with it - 'if it is you', 'if you will' - "
             "instead of being trimmed away? A dropped condition that "
@@ -4133,13 +4122,15 @@ class ContentGenerator(
             "identities, relationships, and stated purposes. Check the opening, "
             "middle, and ending separately. A missing opening claim or stated "
             "purpose is a failure even when the later narration is accurate. "
-            "Do not require repetitive or minor incidental wording, but do "
-            "require every defining claim, event, and causal/purpose detail.\n"
-            "- Events and order: are the passage's events present and "
-            "in the passage's order? Anything material the passage states "
-            "but the narration drops, and anything the narration has that "
-            "the passage never states - invented dialogue, motives, "
-            "feelings, events - is a failure.\n"
+            "Do not require every incidental detail or the source's phrasing. Require "
+            "the defining claims, events, and causes or purposes that matter to the story.\n"
+            "- Events and order: preserve the material events, chronology and essential "
+            "circumstances of the passage. Accept natural paraphrase and reasonable dramatic "
+            "or contextual details that support the story, even when not explicitly stated. "
+            "Reject material omissions, contradictions, unrelated actions or events, invented "
+            "dialogue, or additions that materially change the story or its meaning. "
+            "Keep indirect reports indirect. Judge the narration as a whole; do not reject "
+            "harmless inferences or alternate wording merely because the source does not use them.\n"
             "- Speaker attribution: is it unmistakably clear who speaks, "
             "looks, asks, answers, and acts? Reject a pronoun when it could "
             "reasonably assign the words or action to the wrong person.\n"
@@ -4159,10 +4150,9 @@ class ContentGenerator(
             "curly double marks “…” for source double quotes and curly single "
             "marks ‘…’ for source single quotes, including nested speech. Do not "
             "switch quotation levels or use straight ASCII quotation marks.\n"
-            "- Names and references: does the narration use the "
-            "passage's own names and titles, and never speak a "
-            "chapter, verse, or reference? An invented title is a "
-            "failure.\n\n"
+            "- Names and references: preserve the passage's established identities and titles, "
+            "and never speak a chapter, verse, or reference. Reject invented identities or "
+            "titles that materially misrepresent a character.\n\n"
             "RETURN\n"
             "Return exactly ONE object with two fields, and nothing "
             "else:\n"
@@ -4222,9 +4212,9 @@ class ContentGenerator(
             "character of the material while still avoiding an unnecessary "
             "word-for-word read-through of unquoted prose.\n"
             "- The delivery should sound clear and natural when read aloud. It "
-            "may be vivid and engaging, but must not manufacture suspense, "
-            "emotions, motives, dialogue, or details that the passage does not "
-            "establish. Do not demand theatrical or sensational language.\n\n"
+            "may be vivid and engaging, with reasonable dramatic or contextual details "
+            "that support the passage. Do not introduce invented dialogue, unrelated events, "
+            "or materially distorted motives or meaning. Do not demand theatrical or sensational language.\n\n"
             "WHEN TO REJECT\n"
             "Reject only when the unquoted narration is clearly and substantially "
             "a source-text read-through: for example, when substantial portions "
@@ -4311,13 +4301,22 @@ class ContentGenerator(
             "passage or skips an opening claim or purpose is incomplete, even "
             "if everything it does include is accurate. Preserve claims that "
             "establish who someone is, why an action is done, or what a "
-            "testimony declares.\n\n"
+            "testimony declares. When the passage starts with a pronoun whose "
+            "antecedent is not stated, check the action and its consequence, "
+            "not an identity that must be inferred from an earlier passage. "
+            "A neutral description or reasonable contextual identification "
+            "is not an omission. Check whether an important cause, relationship, or "
+            "circumstance is lost in a way that materially changes the story or meaning. "
+            "Check distinct events separately, but accept equivalent phrasing and natural "
+            "compression that preserves their meaning.\n\n"
             "This is a purposeful retelling, not a full read-through: do not "
             "reject the omission of repetitive wording, minor incidental "
             "details, or stylistic phrasing that does not change the story. "
             "Reject any missing event, defining claim, theological statement, "
             "relationship, or causal/purpose detail that materially contributes "
-            "to the passage. Do not confuse paraphrase with omission.\n\n"
+            "to the passage. Judge completeness by the story and meaning as a whole, "
+            "not by whether every individual detail or preferred wording appears. "
+            "Do not confuse paraphrase with omission.\n\n"
             "RETURN exactly one JSON object with: accurate (boolean) and "
             "issues (string). Set accurate=true only when all material parts "
             "are represented in the correct order. When false, list the exact "
@@ -4362,10 +4361,6 @@ class ContentGenerator(
         """
         deterministic_issues = (
             narration_quote_problems(
-                scripture.get("text", ""),
-                narration,
-            )
-            + narration_speaker_problems(
                 scripture.get("text", ""),
                 narration,
             )
@@ -4611,6 +4606,22 @@ class ContentGenerator(
                 scripture.get("text", ""),
                 narration,
             )
+            quote_references = _source_quote_references(scripture.get("text", ""))
+            # Reject unknown references instead of ever sending them to TTS.
+            reference_pattern = r"\[QUOTE_[^\]\n]*\]"
+            unknown = [reference for reference in re.findall(reference_pattern, narration)
+                       if reference not in quote_references]
+            if unknown:
+                issue = "Unknown quotation reference(s): " + ", ".join(unknown)
+                remember_feedback("Quotation references", issue + ". Use only the listed references.")
+                self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
+                continue
+            narration = re.sub(reference_pattern, lambda match: quote_references[match.group(0)], narration)
+            if re.search(r"\bQUOTE_", narration, re.IGNORECASE):
+                issue = "Malformed quotation reference; use the listed [QUOTE_n] syntax."
+                remember_feedback("Quotation references", issue)
+                self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
+                continue
             narration = normalize_typographic_punctuation(narration)
             narration = repair_quote_spacing_and_terminal_punctuation(narration)
 
@@ -4620,10 +4631,6 @@ class ContentGenerator(
                     narration,
                 )
                 + narration_quote_style_problems(
-                    scripture.get("text", ""),
-                    narration,
-                )
-                + narration_speaker_problems(
                     scripture.get("text", ""),
                     narration,
                 )
@@ -5191,7 +5198,7 @@ class ContentGenerator(
         current_segments = list(segments or [])
         if not current_narration:
             current_narration = self.write_narration(scripture)
-            current_segments = self.build_segments(current_narration)
+            current_segments = self.build_segments({"text": current_narration})
 
         verify_visuals = bool(
             self.generation_config.get("verify_visuals", True)
@@ -5342,7 +5349,7 @@ class ContentGenerator(
                 scripture,
                 episode_feedback=confirmed_feedback["narration"],
             )
-            current_segments = self.build_segments(current_narration)
+            current_segments = self.build_segments({"text": current_narration})
 
 
 def _clean_narration(text):
