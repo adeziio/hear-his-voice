@@ -574,6 +574,28 @@ def normalize_typographic_punctuation(text):
     return "".join(output)
 
 
+def ensure_visual_style_prefix(text):
+    """Ensure every generated visual prompt begins with the required style tag."""
+    value = normalize_typographic_punctuation(str(text or "").strip())
+    if not value:
+        return value
+
+    lowered = value.lower()
+    if lowered.startswith("style: realistic."):
+        return "Style: realistic." + value[len("Style: realistic."):]
+
+    for prefix in ("style: realistic ", "style: realistic,", "style: realistic:"):
+        if lowered.startswith(prefix):
+            remainder = value[len("Style: realistic"):].lstrip(" .,:;-—–")
+            return "Style: realistic. " + remainder if remainder else "Style: realistic."
+
+    if lowered.startswith("realistic.") or lowered.startswith("realistic "):
+        remainder = value[len("realistic"):].lstrip(" .,:;-—–")
+        return "Style: realistic. " + remainder if remainder else "Style: realistic."
+
+    return f"Style: realistic. {value}"
+
+
 def repair_quote_spacing_and_terminal_punctuation(text):
     """Repair mechanical errors immediately outside balanced quote delimiters.
 
@@ -1978,7 +2000,10 @@ class ContentGenerator(
             "Make the chosen moment concrete and recognizable. If the segment "
             "contains several actions, select ONE important, visually clear "
             "action or moment and depict that well; the clip does not need to "
-            "cover the other actions in the same segment. Include the people, "
+            "cover the other actions in the same segment. For quoted speech or a "
+            "continuing conversation spread across adjacent segments, keep the speaker, "
+            "listener, and established setting continuous unless the narration itself "
+            "clearly changes the location or participants. Include the people, "
             "objects, or setting needed to make the selected moment understandable, "
             "but do not force every named person into the shot. A relevant symbolic "
             "or contextual image is also acceptable when it meaningfully represents "
@@ -4811,7 +4836,7 @@ class ContentGenerator(
             if not isinstance(parsed, dict):
                 parsed = {}
 
-            query = normalize_typographic_punctuation(
+            query = ensure_visual_style_prefix(
                 str(parsed.get("search_query") or "").strip()
             )
             if isinstance(parsed.get("visual_direction"), str):
