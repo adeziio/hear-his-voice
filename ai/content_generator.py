@@ -1852,18 +1852,8 @@ class ContentGenerator(
         )
 
         segment = segments[index]
-        before = (
-            segments[index - 1] if index > 0
-            else "(this is the opening segment)"
-        )
-        after = (
-            segments[index + 1] if index + 1 < len(segments)
-            else "(this is the final segment)"
-        )
-        full_telling = "\n".join(
-            f"{position + 1}. {part}"
-            for position, part in enumerate(segments)
-        )
+        before = " ".join(segments[:index]) or "(opening of the passage)"
+        after = " ".join(segments[index + 1:]) or "(end of the supplied passage)"
         prior_visual_context = "\n".join(
             f"- Segment {position + 1}: {str(item.get('search_query') or '').strip()}"
             for position, item in enumerate(prior_visuals or [])
@@ -1884,29 +1874,42 @@ class ContentGenerator(
             + ")\n\n"
             "THE SOURCE PASSAGE\n"
             + str(scripture.get("text") or "").strip()
-            + "\n\n"
-            "FULL NARRATION IN ORDER - CONTEXT ONLY\n"
-            + full_telling
-            + "\n\n"
-            "THE ASSIGNED NARRATION SEGMENT - VISUAL FOCUS\n"
-            + segment
-            + "\n\n"
-            "IMMEDIATELY BEFORE\n"
+            + "\n\nNARRATION BEFORE THIS CLIP (IN ORDER)\n"
             + before
-            + "\nIMMEDIATELY AFTER\n"
+            + f"\n\nASSIGNED NARRATION CLIP {index + 1} OF {len(segments)} - VISUAL FOCUS\n"
+            + segment
+            + "\n\nNARRATION AFTER THIS CLIP (CONTEXT ONLY)\n"
             + after
-            + ("\n\nPREVIOUSLY APPROVED VISUALS - CHARACTER CONTINUITY ONLY\n"
-               "Reuse the same established character appearance and clothing "
-               "for recurring people. These earlier prompts are references "
-               "for character consistency, not instructions to repeat their "
-               "actions or scenes:\n" + prior_visual_context
+            + ("\n\nPREVIOUSLY APPROVED VISUALS - CONTINUITY AND SHOT REFERENCES\n"
+               "Reuse established character appearance and clothing for recurring people. "
+               "Preserve their source-supported setting and state when the same event continues. "
+               "These prompts are not factual authority; do not copy a prior error, "
+               "unrelated subject, or action into the assigned moment:\n" + prior_visual_context
                if prior_visual_context else "")
             + "\n\n"
+            "RESOLVE THE CURRENT STORY MOMENT FIRST\n"
+            "Read the entire source passage and the narration before, during, and after "
+            "this clip as one continuous account. A word-chunk boundary is not a new scene. "
+            "Resolve the complete sentence, quotation, and any nested quotation before "
+            "choosing a visual. Identify the actual speaker, addressee, established setting, "
+            "and what has already happened at the selected moment. Distinguish an event "
+            "that actually occurs from an event merely mentioned in dialogue, a question, "
+            "hypothetical statement, instruction, prediction, or recollection. An action "
+            "named inside a question or quoted example is not a new action in the story. "
+            "Show the ongoing speech or a relevant reaction instead of acting out its "
+            "words. A direct command does not establish that its result has happened. "
+            "Carry forward the established scene and character state until the source "
+            "actually changes them. Later text can resolve grammar and references, not "
+            "authorize jumping ahead. Stop at the last event in the supplied source; "
+            "never complete the familiar story from memory.\n\n"
             "STORY CONTINUITY BEFORE SHOT VARIETY\n"
-            "Follow the source and narration in event order. Once an event has an established "
-            "setting, keep it for its continuous actions and dialogue until the story moves elsewhere. "
-            "Do not relocate the event merely because a later chunk does not repeat the location. "
-            "Earlier visual prompts are not evidence for a new location or event.\n\n"
+            "Identify the selected moment's participants, established location, event stage, "
+            "and action from the full source and narration before choosing a shot. "
+            "Carry forward those facts through uninterrupted actions and dialogue. "
+            "Keep the explicitly stated means of an action, not just its outcome. "
+            "A later location or outcome is not true before its narrated transition. "
+            "State the relevant setting and action clearly in each standalone prompt. "
+            "Vary framing or focal subject, not established story facts.\n\n"
             "ADJACENT-SHOT VARIETY - IMPORTANT\n"
             "The immediately preceding clip is a no-repeat camera reference. "
             "Do not use the same camera angle, shot distance, viewpoint, focal "
@@ -1926,6 +1929,10 @@ class ContentGenerator(
             "action or story beat, or may begin or end in the middle of a sentence. "
             "Resolve sentence and quotation fragments using the complete sentence or "
             "speech they belong to, including its speaker, recipient, and setting. "
+            "If the chunk is a dependent clause, explanation, or concluding fulfillment "
+            "statement with no separate event, illustrate the event or state it completes. "
+            "Keep that moment's location, identity, and life stage; use a different "
+            "framing or focal subject if the preceding clip shows the same moment. "
             "Depict a command as a command, not its later fulfillment unless that "
             "fulfillment is also narrated at this moment. "
             "Because this is one short clip, choose the single clearest meaningful "
@@ -1936,18 +1943,31 @@ class ContentGenerator(
             "For the chosen event, show the event itself when visually feasible, "
             "not merely someone waiting for it or thinking about it. Preserve "
             "essential circumstances from the SOURCE even if the narration is "
-            "compressed: show a dream as a dream, not a waking encounter. "
-            "Choose the story beat before the camera angle. Prefer the most "
-            "concrete narrated beat over a generic contemplation, kneeling, or "
-            "listening pose when the segment clearly includes a visible action "
-            "such as ordering, traveling, arriving, hearing news, settling, or "
-            "lowering someone. When the story moves "
+            "compressed. If depicting an encounter, make its participants and "
+            "circumstances recognizable; distinguish a dream from waking reality. "
+            "Choose a meaningful, concrete beat before the camera angle. "
+            "Do not substitute a generic pose for a specific narrated event. "
+            "When the story moves "
             "to a new action or place, show that change rather than reusing an "
             "earlier static tableau with a different camera. Give each visible "
             "person a simple, compatible action and position; do not make one "
             "character carry or lift multiple people when the event only involves "
             "taking them along. Describe each person’s role in the action separately. "
             "Avoid contradictory poses and overloaded staging.\n\n"
+            "FIDELITY OF THE CHOSEN MOMENT\n"
+            "Preserve how the selected event actually occurs. Resolve quoted speech "
+            "to its original delivery in the source, even across segment boundaries. "
+            "Spoken or dreamed instructions remain spoken or dreamed; do not turn them "
+            "into a written message unless the source establishes one. A clear reaction "
+            "to the actual encounter is also valid. If the segment includes the response "
+            "to instructions, prefer that response when it makes a clearer shot. "
+            "Ordinary background props are fine but must not become the means of "
+            "receiving instructions. Do not introduce a separate "
+            "interaction or subplot to illustrate an emotion or abstract statement. "
+            "Keep the source-established life stage and condition of each subject. "
+            "For any explicitly established fact necessary to recognize the chosen "
+            "moment, state it in the standalone prompt rather than assuming the video "
+            "model knows the surrounding story.\n\n"
             "The assigned segment determines what the clip is about. "
             "Use the full narration and Scripture passage only to clarify "
             "who is involved, the biblical setting, and the order of events. "
@@ -1962,8 +1982,10 @@ class ContentGenerator(
             "objects, or setting needed to make the selected moment understandable, "
             "but do not force every named person into the shot. A relevant symbolic "
             "or contextual image is also acceptable when it meaningfully represents "
-            "one part of the assigned segment. Do not use an unrelated biblical "
-            "scene as a substitute. Keep the prompt to one coherent continuous shot. "
+            "one part of the assigned segment in its resolved context. For a dependent "
+            "statement, a contextual shot of the established place or people is enough; "
+            "a generic portrait with no connection to that event or state is not. "
+            "Keep the prompt to one coherent continuous shot. "
             "Do not add a separate later or earlier event as though it is happening "
             "simultaneously; subtle atmosphere or background context is fine when it "
             "does not confuse the chronology or distract from the selected moment.\n\n"
@@ -1975,29 +1997,25 @@ class ContentGenerator(
             "part of this moment; do not insert him into scenes where he is "
             "not present.\n\n"
             "CHARACTER APPEARANCE AND CONTINUITY\n"
-            "When a named biblical character is central to the scene, "
-            "describe their recognizable appearance and clothing using "
-            "distinctive details established in Scripture, including relevant "
-            "details from elsewhere in Scripture when appropriate. Prefer a "
-            "distinctive scriptural garment or identifying detail over generic "
-            "robes, tunics, cloaks, or head coverings when Scripture establishes "
-            "something more specific. Keep the same character's description "
-            "consistent across scenes. Do not invent physical features or "
-            "clothing that Scripture does not establish.\n\n"
+            "Keep recurring people visually consistent from shot to shot. For Jesus, "
+            "never describe physical appearance; identify him only by name, actions, "
+            "role, and place in the scene. For other first-century Judean or Galilean "
+            "people, use broad Levantine / Eastern Mediterranean appearance and "
+            "period-appropriate clothing. Avoid invented distinctive traits, named "
+            "costumes, or details imported from other passages unless the current "
+            "passage itself clearly establishes them. Preserve the source-established "
+            "life stage and family relationships of central figures.\n\n"
             "Keep established indoor/outdoor setting, relevant participants, "
             "and the current stage of the event consistent. Use plausible "
             "details where Scripture is silent, without importing later actions, "
-            "unrelated participants, or changing the established scene. If the "
-            "narration identifies someone as a young child or child, do not "
-            "depict that person as an older child or adult. If a prophecy is "
-            "fulfilled by people settling, living, or remaining in a place, show "
-            "those people in that place rather than replacing the moment with a "
-            "future ministry image or a solitary symbolic figure. Exact "
+            "unrelated participants, or changing the established scene. Preserve a "
+            "character's source-established identity, life stage and current condition. "
+            "For contextual or symbolic shots, connect the chosen subject to the actual "
+            "event, identity or location being narrated; do not substitute an unrelated "
+            "event or a different period of that person's life. Exact "
             "positions and minor background details may vary naturally.\n\n"
-            "Use a historically plausible biblical-era setting: ancient "
-            "stone or mudbrick buildings, streets, homes, landscapes, and "
-            "period-appropriate clothing and objects. No modern clothing, "
-            "architecture, roads, vehicles, or technology. Never describe "
+            "Use historically plausible biblical-era settings, clothing and objects "
+            "appropriate to the selected event. Avoid modern details. Never describe "
             "Jesus's physical appearance; identify him by name, actions, "
             "and place in the scene.\n\n"
             "Use typographic punctuation in the visual prompt: ’ for apostrophes, "
@@ -2014,7 +2032,17 @@ class ContentGenerator(
             + creative_directions
             + "\n\nCHANNEL VISUAL RULES\n"
             + visual_rules
-            + "\n\nRETURN exactly one JSON object with:\n"
+            + "\n\nUse style guidance only for presentation, not as a source of story content. "
+            "Before returning the shot, locate the source words supporting the chosen "
+            "action, its means, and its stage. Compare the actual visual against those "
+            "words, including location and participants. Correct material "
+            "contradictions; do not import subjects, settings or props from examples, "
+            "earlier visual prompts or unrelated passages. One faithful moment is enough. "
+            "Do not use recurring decorative scenery, lighting, objects or poses as "
+            "a default template. Include incidental details only when useful to this "
+            "specific shot; preserve actual setting continuity rather than changing "
+            "the location to fit an aesthetic.\n\n"
+            "RETURN exactly one JSON object with:\n"
             "- search_query: the complete standalone SnapGenAI visual prompt.\n"
             "- visual_direction: one concise sentence describing the same shot.\n"
         )
@@ -2025,7 +2053,11 @@ class ContentGenerator(
                 "Use the feedback below to correct the mismatch. Do not "
                 "repeat a rejected scene or merely reword it; choose a "
                 "clearer visual that directly represents the assigned "
-                "narration segment. Address each rejection reason.\n"
+                "narration segment. Treat review feedback as a suggestion, not "
+                "Scripture: apply only corrections supported by the actual passage "
+                "and current story moment. Never follow feedback that imports a later "
+                "or unrelated event, changes a quotation into an action, or contradicts "
+                "the source.\n"
                 + feedback
                 + "\n"
             )
@@ -2045,18 +2077,8 @@ class ContentGenerator(
         channel = self.channel_config.get("channel", {})
         name = str(channel.get("name", "Hear His Voice"))
         segment = segments[index]
-        before = (
-            segments[index - 1] if index > 0
-            else "(this is the opening segment)"
-        )
-        after = (
-            segments[index + 1] if index + 1 < len(segments)
-            else "(this is the final segment)"
-        )
-        full_telling = "\n".join(
-            f"{position + 1}. {part}"
-            for position, part in enumerate(segments)
-        )
+        before = " ".join(segments[:index]) or "(opening of the passage)"
+        after = " ".join(segments[index + 1:]) or "(end of the supplied passage)"
         prior_visual_context = "\n".join(
             f"- Segment {position + 1}: {str(item.get('search_query') or '').strip()}"
             for position, item in enumerate(prior_visuals or [])
@@ -2074,13 +2096,11 @@ class ContentGenerator(
             + scripture["translation"]
             + ")\n\nSOURCE PASSAGE\n"
             + str(scripture.get("text") or "").strip()
-            + "\n\nFULL NARRATION IN ORDER - CONTEXT\n"
-            + full_telling
-            + "\n\nASSIGNED NARRATION SEGMENT - THE VISUAL MUST SUPPORT THIS\n"
-            + segment
-            + "\n\nIMMEDIATELY BEFORE\n"
+            + "\n\nNARRATION BEFORE THIS CLIP (IN ORDER)\n"
             + before
-            + "\nIMMEDIATELY AFTER\n"
+            + f"\n\nASSIGNED NARRATION CLIP {index + 1} OF {len(segments)} - THE VISUAL MUST SUPPORT THIS\n"
+            + segment
+            + "\n\nNARRATION AFTER THIS CLIP (CONTEXT ONLY)\n"
             + after
             + "\n\nPROPOSED VISUAL\n"
             + str(query or "")
@@ -2092,7 +2112,23 @@ class ContentGenerator(
                "or setting may recur when the action genuinely changes.\n"
                + prior_visual_context
                if prior_visual_context else "")
-            + "\n\nACCEPTANCE STANDARD FOR A SHORT CLIP\n"
+            + "\n\n"
+            "RESOLVE THE CURRENT STORY MOMENT FIRST\n"
+            "Read the entire source passage and the narration before, during, and after "
+            "this clip as one continuous account. A word-chunk boundary is not a new scene. "
+            "Resolve the complete sentence, quotation, and any nested quotation before "
+            "choosing a visual. Identify the actual speaker, addressee, established setting, "
+            "and what has already happened at the selected moment. Distinguish an event "
+            "that actually occurs from an event merely mentioned in dialogue, a question, "
+            "hypothetical statement, instruction, prediction, or recollection. An action "
+            "named inside a question or quoted example is not a new action in the story. "
+            "Show the ongoing speech or a relevant reaction instead of acting out its "
+            "words. A direct command does not establish that its result has happened. "
+            "Carry forward the established scene and character state until the source "
+            "actually changes them. Later text can resolve grammar and references, not "
+            "authorize jumping ahead. Stop at the last event in the supplied source; "
+            "never complete the familiar story from memory.\n\n"
+            "ACCEPTANCE STANDARD FOR A SHORT CLIP\n"
             "A narration segment may contain several actions, clauses, or story "
             "beats because it is cut by word count, not by scene. The visual is "
             "NOT required to illustrate the whole segment. Accept it when it clearly "
@@ -2102,7 +2138,10 @@ class ContentGenerator(
             "one clip. Do not reject a good scene merely because another action or "
             "detail from the same segment is not shown. Use neighboring narration "
             "to resolve fragments and identify possible moments; it does not mean "
-            "every neighboring or later event must appear in this visual.\n\n"
+            "every neighboring or later event must appear in this visual. If the chunk "
+            "only completes or explains an earlier clause, judge the visual against "
+            "the event or state that clause refers to, with its established setting "
+            "and life stage. A different framing of that same event is acceptable.\n\n"
             "Reject only a material mismatch: an unrelated scene, a wrong central "
             "actor or recipient for the moment chosen, a clear contradiction of "
             "Scripture, or a chronology error that materially misleads the viewer. "
@@ -2126,6 +2165,17 @@ class ContentGenerator(
             "segment describes travel or arrival, a generic unrelated indoor pose "
             "is not evidence of that event. A faithful alternative beat or meaningful "
             "symbolic illustration still passes.\n"
+            "Determine the original delivery of any quoted message from the SOURCE "
+            "before evaluating the visual, resolving the whole quotation across chunks. "
+            "A spoken or dreamed message depicted as written instructions is a material "
+            "change unless the source explicitly supports that delivery. Set aligned=false "
+            "and state the actual source delivery and the visual's substituted delivery "
+            "in reason. An ordinary background object or a faithful reaction to the "
+            "encounter is harmless. Reject "
+            "an unrelated subplot, incompatible life stage, or implausible staging. "
+            "Do not count a generic portrait as fulfilling a dependent statement "
+            "merely because it names the correct person. The prompt itself must "
+            "connect to the governing event or state.\n"
             "When the chosen scene depicts speech, verify the speaker against "
             "the source passage's grammar, not merely the nearest person named "
             "in the sentence. For a chosen physical action, include enough of "
@@ -2138,10 +2188,11 @@ class ContentGenerator(
             "which one of those beats the proposed visual actually chooses to show. "
             "The segment may contain multiple events; one accurate, important beat "
             "is sufficient for this short clip.\n"
-            "Set has_concrete_action=true when at least one beat in the segment is "
-            "a visibly depictable physical action or stage of an event, such as "
-            "taking or carrying someone, departing, traveling, arriving, entering, "
-            "giving, receiving, or gathering. Set it false when the central beat "
+            "Set has_concrete_action=true only when at least one beat in the segment "
+            "describes a visibly depictable physical action actually occurring at this "
+            "point in the story. Do not count an action merely mentioned within speech, "
+            "a question, hypothetical statement, or command as a performed action. "
+            "Set it false when the central beat "
             "is a state, condition, or passage of time rather than a distinct "
             "physical action. This includes remaining, staying, living, or "
             "continuing to reside in a stated place until a later event, when no "
@@ -2178,7 +2229,10 @@ class ContentGenerator(
             "A relevant representative or symbolic visual may be acceptable "
             "even when the segment also mentions physical actions, provided the "
             "chosen image meaningfully illustrates one important part of that "
-            "segment. Do not require every person or detail from the full passage "
+            "segment in its resolved story context. Symbolic relevance does not "
+            "excuse an invented event mechanism, wrong life stage, or missing "
+            "connection to the governing event of a dependent clause. "
+            "Do not require every person or detail from the full passage "
             "to appear in this one clip. Do not reject simply because the visual "
             "is not a word-for-word reenactment, omits secondary actions, or uses "
             "reasonable atmosphere, framing, or background detail.\n\n"
@@ -2193,21 +2247,24 @@ class ContentGenerator(
             "they travel there afterward. If the source does not establish the "
             "exact location for this moment, accept a plausible location that "
             "does not contradict the passage; do not invent a location conflict.\n\n"
-            "An established setting persists through uninterrupted actions and dialogue, "
-            "even when the current chunk does not repeat the place. Read the full "
-            "sentence or speech for a short fragment. Do not confuse the destination "
-            "mentioned in a command with the place where it is spoken. Do not infer "
-            "exact positions from sentence counts or estimated timelines. A material "
-            "relocation, premature event, or incompatible participant in the chosen "
-            "scene must set aligned=false even if the main actor or action is correct. "
-            "Accept reasonable details where the setting is genuinely unspecified, "
-            "and relevant symbolic imagery that does not misrepresent an actual event.\n\n"
+            "Compare the actual proposed scene to the chosen moment in the source and "
+            "full narration: established location, participants and speech recipient, "
+            "means of the action, event stage and character condition. These facts persist "
+            "through uninterrupted actions and dialogue. Prior approved prompts are not "
+            "factual authority. Do not confuse a mentioned destination or commanded "
+            "outcome with the present moment. Do not infer exact positions from sentence "
+            "counts or estimated timelines. A material contradiction of any of these "
+            "established facts must set aligned=false, even if another element matches. "
+            "Do not silently repair the proposed prompt when assessing it. Accept "
+            "plausible unspecified details, relevant symbolic imagery, and partial "
+            "coverage that does not contradict the chosen moment.\n\n"
             "RETURN exactly one JSON object:\n"
             "- aligned: true when the visual faithfully and meaningfully shows "
             "at least one important beat from the assigned segment, without a "
             "material contradiction. Do not require complete segment coverage.\n"
-            "- has_concrete_action: true if the segment contains at least one "
-            "physical action that could be shown; otherwise false.\n"
+            "- has_concrete_action: true only if the segment narrates a physical "
+            "action actually occurring here, not an action merely mentioned in speech; "
+            "otherwise false.\n"
             "- depicts_concrete_action: true when the visual meaningfully depicts "
             "at least one relevant beat from the segment (a physical action, "
             "contextual state, speech, or symbolic idea); it need not depict all "
@@ -2264,11 +2321,11 @@ class ContentGenerator(
         if not verdict["depicts_concrete_action"]:
             if verdict["has_concrete_action"]:
                 action_issue = (
-                    "The assigned segment contains a depictable physical action, "
-                    "but the proposed visual does not actually show that action. "
-                    "Show the correct actor performing the narrated event, rather "
-                    "than a related prayer, reaction, listening pose, distant "
-                    "silhouette, or general setting."
+                    "Choose a meaningful event or state actually occurring in the "
+                    "assigned moment. Resolve the whole speech and its recipients "
+                    "before choosing a shot; do not enact actions merely mentioned "
+                    "in speech or show a later outcome as if it has happened. "
+                    "A faithful alternative beat or relevant reaction is acceptable."
                 )
             else:
                 action_issue = (
@@ -2292,185 +2349,105 @@ class ContentGenerator(
         scripture,
         segments,
         visuals,
+        segment_start=0,
+        segment_stop=None,
     ):
-        """Build an episode-wide review of story-beat coverage and visual progression."""
+        """Review a small set of segments with the complete sequence as context."""
         channel = self.channel_config.get("channel", {})
         name = str(channel.get("name", "Hear His Voice"))
-
+        if segment_stop is None:
+            segment_stop = len(segments)
+        targets = list(range(segment_start + 1, segment_stop + 1))
         sequence = []
         for index, (segment, visual) in enumerate(zip(segments, visuals), start=1):
-            if isinstance(visual, dict):
-                prompt = str(visual.get("search_query") or "").strip()
-            else:
-                prompt = str(visual or "").strip()
-
-            entry = (
-                f"SEGMENT {index} NARRATION\n{segment}\n\n"
-                f"SEGMENT {index} VISUAL PROMPT\n{prompt}"
+            query = (
+                str(visual.get("search_query") or "").strip()
+                if isinstance(visual, dict) else str(visual or "").strip()
             )
-            sequence.append(entry)
+            label = "AUDIT TARGET" if index in targets else "CONTEXT ONLY"
+            sequence.append(
+                f"SEGMENT {index} [{label}] NARRATION\n{segment}\n"
+                f"SEGMENT {index} VISUAL PROMPT\n{query}"
+            )
 
         return (
-            "You are the independent episode-wide visual storytelling and "
-            "coverage reviewer for \""
+            "You are the independent visual storytelling reviewer for \""
             + name
-            + "\". Every visual below has passed an initial individual review, "
-            "but you must independently check whether each prompt actually "
-            "depicts its assigned story beat and whether the sequence works "
-            "as a coherent set. Do not assume an individual approval proves "
-            "the concrete action is shown.\n\n"
-            "SCRIPTURE REFERENCE\n"
-            + scripture["reference"]
-            + " ("
-            + scripture["translation"]
-            + ")\n\nSOURCE PASSAGE - CONTEXT FOR FEASIBLE ALTERNATIVES\n"
+            + "\". Judge the written prompts, not rendered footage. Prior approvals "
+            "do not establish accuracy.\n\n"
+            "AUTHORITATIVE SOURCE PASSAGE - ONLY FACTUAL SOURCE\n"
             + str(scripture.get("text") or "").strip()
-            + "\n\nCOMPLETE VISUAL SEQUENCE IN NARRATION ORDER\n"
-            + "\n\n------------------------------\n\n".join(sequence)
-            + "\n\n"
-            "MANDATORY PER-SEGMENT STORY-BEAT AUDIT\n"
-            "For EVERY segment, independently do the following before deciding "
-            "whether the episode passes:\n"
-            "1. Identify the important story beats present in that narration "
-            "segment, resolving sentence fragments with neighboring narration. "
-            "A single word-count segment may contain multiple actions or events.\n"
-            "2. State what the visual prompt actually depicts as its main subject "
-            "and action, including its setting. Do not infer an action or location that the prompt "
-            "does not describe.\n"
-            "3. Decide whether the visual clearly represents AT LEAST ONE meaningful "
-            "beat from that segment. One coherent scene is sufficient even when the "
-            "segment mentions several actions; do not require the visual to cover "
-            "every action, participant, or detail in the chunk. The correct character "
-            "or general setting alone is not enough if the chosen scene is unrelated, "
-            "but a clearly relevant partial illustration is enough. A distant person "
-            "need not perform every action mentioned elsewhere in the segment.\n"
-            "IMPORTANT - STATES AND DURATION: A narration beat such as people "
-            "remaining, staying, living, or continuing to reside in a place until "
-            "a later event is a contextual state, not a physical action that must "
-            "be performed on camera. A faithful scene showing the relevant people "
-            "in the stated place is sufficient. A scene showing people living in "
-            "the stated place can represent that they remained there. Do NOT "
-            "demand visible waiting, watchfulness, anticipation, time passing, "
-            "aging, news of the later event, or a depiction of why the stay ended. "
-            "Do not reject a suitable contextual scene merely because it cannot "
-            "visually prove how long the people stayed or what later ended that stay.\n"
-            "4. Compare the shot with earlier and later clips. Decide whether it "
-            "adds meaningful visual information or substantially repeats the "
-            "same action, pose, composition, and focal subject.\n\n"
-            "Do not give a visual credit for an action that appears only in the "
-            "narration or is merely implied by an unrelated setting. Judge what the "
-            "shot actually describes, including who physically interacts with whom. "
-            "Flag physically incoherent staging and explicit source contradictions. "
-            "Do not credit travel or arrival to a generic pose with no meaningful "
-            "indication of the journey or destination. Do not accept a generic "
-            "contemplation, prayer, or listening pose as a concrete travel, "
-            "arrival, or settlement beat unless the prompt actually describes that "
-            "beat. If the passage identifies someone as a young child or child, "
-            "depicting an older child or adult version of that person is a "
-            "material contradiction. Do not replace an infancy or settlement scene "
-            "with a later famous ministry image merely because it feels symbolic. If the chosen encounter or action is replaced "
-            "by mere anticipation, or its essential circumstances are contradicted, "
-            "mark beat_is_represented=false and include a targeted finding unless "
-            "the prompt faithfully depicts another meaningful beat in the segment "
-            "without contradiction. A dream scene may depict the dream itself. "
-            "Do not credit an action that the prompt explicitly says has not happened. "
-            "However, because each clip is short, showing "
-            "one meaningful action or moment from a multi-beat segment is sufficient; "
-            "the other actions in that segment may be left for narration or neighboring "
-            "clips. A contextual state such as remaining, staying, or living in a place "
-            "does NOT require a physical action or a visual demonstration of duration. "
-            "A meaningful scene showing the relevant people in the stated place is "
-            "sufficient. For speech, prophecy, or abstract ideas, a meaningful symbolic "
-            "or contextual image is acceptable even if the same segment also mentions "
-            "a physical event that the clip does not show.\n\n"
-            "CHRONOLOGY AUDIT\n"
-            "Read every segment in narration order. Do not project a later event "
-            "or destination backward into an earlier segment. A later arrival "
-            "does not establish that the character was already at that destination "
-            "during an earlier warning or decision. If the passage leaves a precise "
-            "location unstated, do not reject a plausible location as a contradiction. "
-            "An established setting carries through the same continuous event, "
-            "even when later chunks do not restate it. Resolve short fragments in "
-            "their complete sentence or speech; a quoted destination is not the "
-            "speaker's current location. Check the stage of the event and who is "
-            "present, not only whether the main action is related. Also check age "
-            "and life-stage when the passage specifies them: a named young child "
-            "should not appear as an older child or adult. A material "
-            "contradiction of that setting, chronology, central participant, or life-stage "
-            "requires a targeted finding for the offending segment and "
-            "beat_is_represented=false, even if some part of the action matches. "
-            "Do not count an incorrect relocation as visual variety. Accept "
-            "plausible unstated details and relevant symbolic imagery, but not a "
-            "later famous scene substituted for the assigned moment.\n\n"
-            "SEQUENCE STORYTELLING REVIEW\n"
-            "- Does the ordered set of clips move through the passage's major "
-            "events and stages in a way a viewer can follow?\n"
-            "- Is the overall story progression understandable from the sequence "
-            "as a whole? Individual clips may show only one selected moment, so do "
-            "not require every action or transition mentioned inside each chunk "
-            "to appear visually. Flag an omitted transition only when its absence "
-            "across the complete sequence would make the story materially confusing "
-            "or misleading. Use only events that actually occur in this passage.\n"
-            "- Do consecutive clips offer meaningfully different visual "
-            "information when the story provides room for it, rather than merely "
-            "rewording the same pose or shot?\n"
-            "- Independently of whether the narration describes one continuous "
-            "conversation or event, adjacent clips must not repeat the same camera "
-            "composition. If the action and setting continue, the later clip should "
-            "use a clearly different useful angle, shot distance, viewpoint, or focal "
-            "subject while preserving the same supported moment. A repeated shot is "
-            "still repetitive when the story beat is continuous; do not invent a new "
-            "event to fix it.\n"
-            "- Are any major segment beats missing because multiple prompts "
-            "reuse a general scene that does not show the assigned event? "
-            "Pay special attention to late-segment prophecy or settlement clips: "
-            "they should not drift into an unrelated future ministry scene or an "
-            "age-inappropriate depiction of the child involved.\n\n"
-            "IMPORTANT ACCEPTANCE STANDARD\n"
-            "Be practical, not perfectionistic. The episode may contain one or "
-            "two less compelling or imperfect clips if they are still relevant "
-            "and do not materially misrepresent the narration. Do not regenerate "
-            "a clip merely to make every shot exceptional. However, do not pass "
-            "a sequence where no meaningful part of a segment is represented, "
-            "where the visuals materially misrepresent an essential story turn, "
-            "or where repeated shots substantially replace distinct narrated "
-            "events. Do not fail the sequence merely because some actions or "
-            "transitions are conveyed by narration rather than shown on screen.\n"
-            "Do not require every clip to depict a different event, location, "
-            "character, or action. The same people, setting, and ongoing action "
-            "may recur, but consecutive clips must still use visibly different "
-            "camera compositions. A useful change of angle, framing, viewpoint, "
-            "or focal subject is enough; do not manufacture a new story event. "
-            "Do not invent actions, emotions, props, locations, or events that "
-            "the passage does not support. Accept reasonable symbolic imagery "
-            "for abstract or prophetic narration.\n\n"
-            "TARGETED FINDINGS\n"
-            "When a problem exists, identify the smallest set of segments that "
-            "should be regenerated. For a repeated pair, normally flag only the "
-            "later or weaker segment. Give a specific reason and a feasible "
-            "alternative focus grounded in that segment and the passage. If no "
-            "clearly better, faithful alternative exists for a minor visual "
-            "weakness, do not force a change.\n\n"
+            + "\n\nFULL NARRATION AS ONE CONTINUOUS ACCOUNT\n"
+            + " ".join(segments)
+            + "\n\nCOMPLETE NUMBERED SEQUENCE IN STORY ORDER\n"
+            + "\n\n".join(sequence)
+            + f"\n\nAUDIT ONLY SEGMENTS {targets}. "
+            "All other segments are context for continuity and comparison, not output targets.\n\n"
+            "CONTEXT AND STORY TIME\n"
+            "For each target, locate its exact narration words in the continuous "
+            "account. Reconstruct the governing sentence or speech, including nested "
+            "quotations, from the source and surrounding narration. Establish the "
+            "current speaker, recipient, place, character state, and event stage before "
+            "reading the target visual. Distinguish what is happening from what is merely "
+            "mentioned, questioned, imagined, predicted, commanded, or recalled. "
+            "An action quoted inside dialogue does not occur just because the words "
+            "describe it. A command does not establish its outcome. The current setting "
+            "and state continue until a narrated transition changes them. Never import "
+            "earlier, later, or neighboring events as the current action, and never "
+            "supply events from outside the supplied source, even if you know the story. "
+            "Dependent clauses and fragments inherit their governing event or state; "
+            "they are not separate scenes.\n\n"
+            "GROUNDED AUDIT\n"
+            "For each target, identify the relevant narration and actual visual text. "
+            "Prefer a short copied phrase from the matching chunk in narrated_beat "
+            "and from its actual visual prompt in depicted_beat. Do not borrow words "
+            "from another segment. If an exact phrase is difficult, leave the evidence "
+            "field empty rather than inventing text. These fields are evidence anchors, "
+            "not additional quality requirements for the visual. Make the coverage "
+            "and repetition decisions using the full story context, not the isolated "
+            "evidence phrase.\n\n"
+            "ACCEPTANCE STANDARD\n"
+            "Accept one meaningful beat in its resolved context, not necessarily every "
+            "action, participant or detail of a chunk. Dialogue may be illustrated by "
+            "the actual conversation or a relevant listener reaction, not by acting "
+            "out the words of a rhetorical question. Contextual states can be shown "
+            "without proving duration. Symbolic or atmospheric imagery is acceptable "
+            "when clearly connected to the governing event. Allow ordinary plausible "
+            "background details, artistic flexibility, and partial coverage.\n"
+            "Reject material mismatches in the actual prompt: wrong event, actor, "
+            "recipient, established setting, means of action, character condition, "
+            "life stage, chronology, physically incoherent staging, or an unrelated "
+            "scene. A spoken or dreamed message must not become a written message "
+            "unless the source supports that means; a connected reaction is fine. "
+            "Do not treat a background prop alone as a contradiction. Do not assume "
+            "a prompt shows an action or location it does not describe. Do not reject "
+            "a valid scene for failing to show an outcome that has not happened in the "
+            "source. Set beat_is_represented=false only for a material contradiction "
+            "or no meaningful relevant beat. Explain the mismatch in issue using the "
+            "actual source and prompt, and give a feasible source-supported alternative.\n\n"
+            "VISUAL PROGRESSION AND VARIETY\n"
+            "Compare the target shot with the complete sequence. Flag repetition only "
+            "when essentially the same shot is replayed or repeated generic imagery "
+            "obscures distinct story beats. The same people, location and ongoing "
+            "action may recur with a meaningful change of framing, angle, viewpoint "
+            "or focal subject. Do not relocate an ongoing scene, change its event stage, "
+            "or invent a new action to create variety. Minor background or lighting "
+            "changes alone are not meaningful reframing. Normally flag only the later "
+            "or weaker shot. Do not demand every secondary action or transition be "
+            "shown if the story remains clear from narration and the full sequence. "
+            "Be practical; minor visual imperfections do not require regeneration.\n\n"
             "RETURN EXACTLY ONE JSON OBJECT\n"
-            "- passes: true when every segment has at least one meaningful beat "
-            "represented and the overall sequence has no material contradiction "
-            "or repetition that obscures the story. Do NOT require complete coverage "
-            "of every segment's actions or details. Minor imperfections in one or "
-            "two otherwise relevant clips do not prevent a pass.\n"
-            "- segment_reviews: return EXACTLY one assessment for EVERY segment, "
-            "in segment order. Each assessment must include segment_index "
-            "(1-based), narrated_beat (the meaningful beat selected for review "
-            "from the segment, not an exhaustive list), depicted_beat "
-            "(what the prompt actually shows), beat_is_represented (boolean), "
-            "materially_repetitive (boolean), issue (empty only when no material "
-            "problem), and suggested_focus (empty when no replacement is needed).\n"
-            "- findings: include only segments that need replacement, using "
-            "segment_index (1-based), issue, and suggested_focus. Findings must "
-            "include segments where NONE of the meaningful beats in the chunk is "
-            "represented, a material contradiction exists, or a later shot "
-            "materially repeats an earlier shot for a distinct narrated beat. Do "
-            "not flag a segment merely because some secondary narration detail "
-            "is not shown.\n"
+            f"- segment_reviews: exactly one entry for each target {targets}, in order. "
+            "Fields: segment_index (original 1-based index), narrated_beat (short "
+            "phrase from that narration chunk, or empty), depicted_beat (short phrase "
+            "from that visual prompt, or empty), beat_is_represented (boolean), materially_repetitive "
+            "(boolean), issue, suggested_focus. Leave issue and suggested_focus empty "
+            "if both checks pass.\n"
+            "- findings: include only audited targets whose beat_is_represented is "
+            "false or materially_repetitive is true; each with segment_index, issue, "
+            "and suggested_focus. Do not introduce a separate ungrounded finding.\n"
+            "- passes: true if all audited targets represent a relevant beat and none "
+            "are materially repetitive.\n"
         )
 
 
@@ -2568,9 +2545,8 @@ class ContentGenerator(
             "should change to a clearly different useful angle, shot distance, viewpoint, "
             "or focal subject while showing the same supported moment.\n"
             "IMPORTANT: A setting or background change alone is NOT a new composition. "
-            "For example, moving the same centrally framed person with the same pose from "
-            "one stone street to another, or from one similar room to another, still reads "
-            "as the same shot if the subject, pose, framing, and layout stay the same.\n"
+            "Moving an otherwise unchanged subject and pose to a different background "
+            "still reads as the same shot if the framing and layout stay the same.\n"
             "Do NOT require a different action, location, character, or time just to "
             "create variety. Repeated characters, locations, clothing, or atmosphere "
             "alone are not repetition; the issue is a back-to-back duplicate composition "
@@ -2867,202 +2843,213 @@ class ContentGenerator(
         segments,
         visuals,
     ):
-        """Verify every segment's story-beat coverage and the complete sequence."""
+        """Audit every segment in small batches, preserving full episode context."""
         if len(segments) != len(visuals):
             raise ContentGenerationError(
                 "Visual sequence review requires exactly one visual per narration segment."
             )
-
-        prompt = self.build_visual_sequence_review_prompt(
-            scripture,
-            segments,
-            visuals,
-        )
-
-        try:
-            response = self.llm.generate(
-                prompt,
-                response_format=VISUAL_SEQUENCE_VERIFICATION_SCHEMA,
-            )
-        except Exception as error:
-            raise ContentGenerationError(
-                f"Episode-wide visual storytelling review could not run: {error}"
-            ) from error
-
-        try:
-            verdict = self.parse_direction(response)
-        except ContentGenerationError as error:
-            raise ContentGenerationError(
-                "Episode-wide visual storytelling review returned no parseable verdict."
-            ) from error
-
-        if not isinstance(verdict, dict) or not isinstance(verdict.get("passes"), bool):
-            raise ContentGenerationError(
-                "Episode-wide visual storytelling review did not return an explicit boolean verdict."
-            )
-
-        raw_reviews = verdict.get("segment_reviews")
-        if not isinstance(raw_reviews, list) or len(raw_reviews) != len(segments):
-            raise ContentGenerationError(
-                "Episode-wide visual review must assess every segment exactly once."
-            )
-
-        reviews_by_segment = {}
-        for item in raw_reviews:
-            if not isinstance(item, dict):
-                raise ContentGenerationError(
-                    "Episode-wide visual review returned a malformed segment assessment."
-                )
-            segment_number = item.get("segment_index")
-            if (
-                isinstance(segment_number, bool)
-                or not isinstance(segment_number, int)
-                or segment_number < 1
-                or segment_number > len(segments)
-                or segment_number in reviews_by_segment
-            ):
-                raise ContentGenerationError(
-                    "Episode-wide visual review returned a missing, duplicate, or invalid segment index."
-                )
-            if (
-                not isinstance(item.get("beat_is_represented"), bool)
-                or not isinstance(item.get("materially_repetitive"), bool)
-            ):
-                raise ContentGenerationError(
-                    "Episode-wide visual review omitted an explicit beat-coverage or repetition verdict."
-                )
-            if any(
-                not isinstance(item.get(field), str) or not item[field].strip()
-                for field in ("narrated_beat", "depicted_beat")
-            ):
-                raise ContentGenerationError(
-                    f"Episode-wide visual review omitted a meaningful narrated/depicted beat description for segment {segment_number}."
-                )
-            reviews_by_segment[segment_number] = item
-            self.log(
-                f"Episode-wide segment {segment_number} audit: "
-                f"narrated beat='{str(item.get('narrated_beat') or '').strip()}', "
-                f"depicted beat='{str(item.get('depicted_beat') or '').strip()}', "
-                f"represented={item['beat_is_represented']}, "
-                f"materially repetitive={item['materially_repetitive']}."
-            )
-
-        if set(reviews_by_segment) != set(range(1, len(segments) + 1)):
-            raise ContentGenerationError(
-                "Episode-wide visual review did not provide one assessment for every segment."
-            )
+        if not segments:
+            return True, []
 
         findings_by_segment = {}
 
         def add_finding(segment_number, issue, suggested_focus=""):
-            normalized_issue = str(issue or "").strip()
-            if not normalized_issue:
-                normalized_issue = (
-                    "The visual does not clearly depict the assigned story beat. "
-                    "Replace it with a scene showing that segment's actual event."
-                )
+            normalized_issue = str(issue or "").strip() or (
+                "The visual does not faithfully depict the assigned story moment. "
+                "Choose a relevant, source-supported beat at the actual stage of the event."
+            )
             entry = findings_by_segment.setdefault(
-                segment_number,
-                {"issue": [], "suggested_focus": []},
+                segment_number, {"issue": [], "suggested_focus": []}
             )
             entry["issue"].append(normalized_issue)
             focus = str(suggested_focus or "").strip()
             if focus:
                 entry["suggested_focus"].append(focus)
 
-        # The per-segment audit is authoritative for missing beat coverage or
-        # material repetition, even if the top-level reviewer verdict conflicts.
-        for segment_number in range(1, len(segments) + 1):
-            item = reviews_by_segment[segment_number]
-            if not item["beat_is_represented"]:
-                add_finding(
-                    segment_number,
-                    item.get("issue") or (
-                        "The prompt does not actually depict the segment's central narrated event. "
-                        "Show the correct actor performing that event rather than a related pose, "
-                        "prayer, reaction, or distant implication."
-                    ),
-                    item.get("suggested_focus"),
-                )
-            if item["materially_repetitive"]:
-                add_finding(
-                    segment_number,
-                    item.get("issue") or (
-                        "This shot materially repeats an earlier visual without adding a distinct "
-                        "stage or meaningful visual information."
-                    ),
-                    item.get("suggested_focus"),
-                )
-
-        raw_findings = verdict.get("findings")
-        if raw_findings is not None and not isinstance(raw_findings, list):
-            raise ContentGenerationError(
-                "Episode-wide visual review returned malformed findings."
-            )
-        for item in raw_findings or []:
-            if not isinstance(item, dict):
-                raise ContentGenerationError(
-                    "Episode-wide visual review returned a malformed finding."
-                )
-            segment_number = item.get("segment_index")
-            if (
-                isinstance(segment_number, bool)
-                or not isinstance(segment_number, int)
-                or segment_number < 1
-                or segment_number > len(segments)
-            ):
-                raise ContentGenerationError(
-                    "Episode-wide visual review returned an invalid segment index."
-                )
-            add_finding(
-                segment_number,
-                item.get("issue"),
-                item.get("suggested_focus"),
+        def evidence_is_grounded(evidence, actual_text):
+            words = _normalize_words(evidence)
+            actual_words = _normalize_words(actual_text)
+            if not words or len(words) < min(3, len(actual_words)):
+                return False
+            # Compare contiguous words, tolerating typography/case differences.
+            return (" " + " ".join(words) + " ") in (
+                " " + " ".join(actual_words) + " "
             )
 
-        # A separate adjacent-pair review is deliberately run even when the
-        # episode-wide reviewer reports a pass. The focused comparison catches
-        # near-duplicate prompts that can be overlooked in a broad sequence audit.
-        pairwise_findings = self.verify_visual_pairs(
-            scripture,
-            segments,
-            visuals,
-        )
-        for item in pairwise_findings:
-            add_finding(
-                item["segment_index"],
-                item["issue"],
-                item.get("suggested_focus", ""),
+        segments_per_batch = 3
+        for segment_start in range(0, len(segments), segments_per_batch):
+            segment_stop = min(segment_start + segments_per_batch, len(segments))
+            expected = set(range(segment_start + 1, segment_stop + 1))
+            self.log(
+                f"Reviewing visual story beats {segment_start + 1}-{segment_stop} "
+                f"({len(expected)} segments, full passage context)..."
             )
+            prompt = self.build_visual_sequence_review_prompt(
+                scripture, segments, visuals,
+                segment_start=segment_start, segment_stop=segment_stop,
+            )
+            review_feedback = None
+            review_round = 0
+            while True:
+                review_prompt = prompt
+                if review_feedback:
+                    review_prompt += (
+                        "\n\nPREVIOUS BATCH AUDIT WAS INVALID\n"
+                        + review_feedback
+                        + "\nReturn a complete replacement audit for only these targets. "
+                        "Base each decision on its actual narration and visual prompt. "
+                        "Do not revise the visuals or fill in missing events.\n"
+                    )
+                try:
+                    response = self.llm.generate(
+                        review_prompt,
+                        response_format=VISUAL_SEQUENCE_VERIFICATION_SCHEMA,
+                    )
+                except Exception as error:
+                    raise ContentGenerationError(
+                        f"Episode-wide visual storytelling review could not run: {error}"
+                    ) from error
 
-        findings = []
-        for segment_number in sorted(findings_by_segment):
-            item = findings_by_segment[segment_number]
-            findings.append({
-                "segment_index": segment_number,
-                "issue": " ".join(dict.fromkeys(item["issue"])),
-                "suggested_focus": " ".join(dict.fromkeys(item["suggested_focus"])),
-            })
+                try:
+                    verdict = self.parse_direction(response)
+                    if not isinstance(verdict, dict) or not isinstance(verdict.get("passes"), bool):
+                        raise ContentGenerationError(
+                            "Episode-wide visual review did not return an explicit boolean verdict."
+                        )
+                    raw_reviews = verdict.get("segment_reviews")
+                    if not isinstance(raw_reviews, list) or len(raw_reviews) != len(expected):
+                        raise ContentGenerationError(
+                            f"Expected one assessment for each target {sorted(expected)}."
+                        )
+                    reviews_by_segment = {}
+                    ungrounded = set()
+                    for item in raw_reviews:
+                        if not isinstance(item, dict):
+                            raise ContentGenerationError("Malformed visual segment assessment.")
+                        number = item.get("segment_index")
+                        if type(number) is not int or number not in expected or number in reviews_by_segment:
+                            raise ContentGenerationError(
+                                f"Invalid or duplicate segment index {number}; required {sorted(expected)}."
+                            )
+                        if any(not isinstance(item.get(field), bool) for field in (
+                            "beat_is_represented", "materially_repetitive"
+                        )):
+                            raise ContentGenerationError(
+                                f"Segment {number} omitted an explicit coverage or repetition verdict."
+                            )
+                        visual = visuals[number - 1]
+                        query = (
+                            str(visual.get("search_query") or "").strip()
+                            if isinstance(visual, dict) else str(visual or "").strip()
+                        )
+                        for field, actual in (
+                            ("narrated_beat", segments[number - 1]),
+                            ("depicted_beat", query),
+                        ):
+                            value = item.get(field)
+                            if not isinstance(value, str) or not evidence_is_grounded(value, actual):
+                                # A poor evidence quotation is not a visual rejection
+                                # or a reason to repeat an otherwise complete batch.
+                                ungrounded.add(number)
+                        reviews_by_segment[number] = item
+                    if set(reviews_by_segment) != expected:
+                        raise ContentGenerationError(
+                            f"Review did not cover targets {sorted(expected)} exactly once."
+                        )
 
-        # Concrete per-segment and pairwise findings are actionable and must
-        # trigger targeted regeneration, regardless of the reviewer's overall
-        # flag. Conversely, an overall rejection with no segment-level or
-        # pairwise finding is internally inconsistent: there is nothing the
-        # regeneration loop can target. Do not abort a valid generation for
-        # this contradictory summary flag; rely on the exhaustive detailed
-        # assessments and record the inconsistency for diagnosis.
-        if not findings:
-            if not verdict["passes"]:
+                    rejected = {
+                        number for number, item in reviews_by_segment.items()
+                        if not item["beat_is_represented"] or item["materially_repetitive"]
+                    }
+                    raw_findings = verdict.get("findings")
+                    if not isinstance(raw_findings, list):
+                        raise ContentGenerationError("Malformed visual review findings.")
+                    for item in raw_findings:
+                        if not isinstance(item, dict):
+                            raise ContentGenerationError("Malformed visual review finding.")
+                        number = item.get("segment_index")
+                        if type(number) is not int or number not in rejected:
+                            raise ContentGenerationError(
+                                "A finding targets a segment outside this batch or contradicts "
+                                "its passing coverage/repetition assessment. Reconcile the verdicts."
+                            )
+
+                    break
+                except ContentGenerationError as error:
+                    review_round += 1
+                    review_feedback = str(error)
+                    self.log(
+                        f"Episode-wide visual review batch {segment_start + 1}-{segment_stop} "
+                        f"was incomplete or inconsistent on attempt {review_round} "
+                        f"({review_feedback}); retrying only this audit without regenerating visuals..."
+                    )
+
+            # All indices and verdict fields are structurally valid. Resolve an
+            # ungrounded assessment using the existing individual visual check,
+            # with the actual prompt and full passage, rather than retrying a
+            # batch until the model can reproduce an exact evidence substring.
+            # Do not propagate unsupported batch findings for that segment.
+            for number in sorted(expected):
+                item = reviews_by_segment[number]
+                if number in ungrounded:
+                    visual = visuals[number - 1]
+                    query = (
+                        str(visual.get("search_query") or "").strip()
+                        if isinstance(visual, dict) else str(visual or "").strip()
+                    )
+                    self.log(
+                        f"Episode-wide segment {number} audit evidence was not grounded; "
+                        "rechecking the existing visual with the individual verifier."
+                    )
+                    aligned, reason = self.verify_visual(
+                        scripture, segments, number - 1, query,
+                        prior_visuals=visuals[:number - 1],
+                    )
+                    self.log(
+                        f"Episode-wide segment {number} individual recheck: "
+                        f"represented={aligned}."
+                    )
+                    if not aligned:
+                        add_finding(number, reason)
+                    continue
+
                 self.log(
-                    "WARNING: Episode-wide visual reviewer returned passes=false "
-                    "but all per-segment assessments and adjacent-pair checks "
-                    "identified no actionable issue. Accepting the sequence "
-                    "based on the detailed assessments rather than aborting "
-                    "the generation."
+                    f"Episode-wide segment {number} audit: "
+                    f"narration evidence='{item['narrated_beat']}', "
+                    f"visual evidence='{item['depicted_beat']}', "
+                    f"represented={item['beat_is_represented']}, "
+                    f"materially repetitive={item['materially_repetitive']}."
                 )
-            return True, []
+                if number in rejected:
+                    issue = item.get("issue") or (
+                        "The shot materially repeats an earlier composition. "
+                        "Reframe the same supported story moment."
+                        if item["beat_is_represented"] else
+                        "The shot does not faithfully represent the assigned moment."
+                    )
+                    add_finding(number, issue, item.get("suggested_focus"))
+            for item in raw_findings:
+                if item["segment_index"] not in ungrounded:
+                    add_finding(item["segment_index"], item.get("issue"), item.get("suggested_focus"))
+            if not verdict["passes"] and not rejected:
+                self.log(
+                    "WARNING: Visual story-beat batch reported passes=false "
+                    "without a rejected segment; relying on detailed assessments."
+                )
 
-        return False, findings
+        # Keep the existing independent adjacent-pair checks unchanged.
+        for item in self.verify_visual_pairs(scripture, segments, visuals):
+            add_finding(item["segment_index"], item["issue"], item.get("suggested_focus", ""))
+
+        findings = [
+            {
+                "segment_index": number,
+                "issue": " ".join(dict.fromkeys(findings_by_segment[number]["issue"])),
+                "suggested_focus": " ".join(dict.fromkeys(findings_by_segment[number]["suggested_focus"])),
+            }
+            for number in sorted(findings_by_segment)
+        ]
+        return not findings, findings
 
 
     def build_metadata_prompt(
@@ -3095,6 +3082,10 @@ class ContentGenerator(
             "TITLE RULES\n"
             "The title must be clear, factual, recognizable, and about what "
             "this passage actually says or does. Write it in plain words.\n"
+            "- Every event named in the title must occur within this excerpt. "
+            "For a journey, distinguish the starting location from the destination "
+            "and a prior stay from an actual narrated departure or arrival. Do not "
+            "use a familiar event title from a neighboring passage.\n"
             "- Consider the entire passage before choosing the title. Identify "
             "its most distinctive event, person or group, and story arc.\n"
             "- Prefer concrete identifying words: name the relevant person or "
@@ -3204,6 +3195,13 @@ class ContentGenerator(
             + "\n\nPROPOSED SUMMARY\n"
             + str(summary or "").strip()
             + "\n\nTITLE REVIEW\n"
+            "First compare EVERY event named in the title independently against "
+            "the source. Check the actor, action, and direction of any journey. "
+            "A place already occupied at the start is not a narrated journey to "
+            "that place. Set title_passes=false if any named event belongs to an "
+            "earlier or later excerpt or reverses origin and destination, even if "
+            "the other event in the title is correct. Do not let a correct summary "
+            "rescue an incorrect title. "
             "Set title_passes=true only when the title is accurate to the passage, "
             "natural and idiomatic in its wording, recognizable and specific enough to tell "
             "a viewer what the episode is about, and appropriately concise. "
@@ -3214,7 +3212,7 @@ class ContentGenerator(
             "does not need to list every event; it should identify the most "
             "distinctive central event or connected story. Accept traditional "
             "biblical terminology supported by the passage and context, "
-            "including terms such as Magi where appropriate. Do not require "
+            "when those terms accurately identify an event or person in the excerpt. Do not require "
             "one specific wording or title formula. Also reject clearly awkward "
             "wording that foregrounds an incidental place instead of the people "
             "and event, when a more natural subject-action title is available. "
@@ -4896,7 +4894,10 @@ class ContentGenerator(
             + "\n".join(sequence)
             + "\n\nCreate a replacement only for the assigned narration segment. "
             "Make it meaningfully different from the other clips while remaining "
-            "faithful to this segment and the source passage. Do not change the "
+            "faithful to this segment and the source passage. Review findings and "
+            "suggested alternatives are untrusted until confirmed against the actual "
+            "source and complete speech at this point. Ignore any claimed event or "
+            "outcome not occurring in the supplied passage at this moment. Do not change the "
             "other segments. If the narration describes the same continuous "
             "event as a neighboring clip, keep the source-established place, "
             "participants and correct stage of the event, not an error in a "
