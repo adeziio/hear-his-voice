@@ -1,13 +1,20 @@
 import json
 import asyncio
+import time
 
 from pathlib import Path
 
 import edge_tts
+from edge_tts.exceptions import NoAudioReceived
 
 from moviepy import (
     AudioFileClip
 )
+
+
+MAX_SYNTHESIS_RETRIES = 3
+
+SYNTHESIS_RETRY_BASE_DELAY_SECONDS = 2.0
 
 
 class NarrationError(
@@ -263,16 +270,63 @@ def generate_narration(
         f"Generating narration audio ({voice})..."
     )
 
-    asyncio.run(
-        _synthesize(
-            text,
-            voice,
-            f"{base_rate:+d}%",
-            pitch,
-            audio_path,
-            words_path
-        )
-    )
+    last_error = None
+
+    for attempt in range(1, MAX_SYNTHESIS_RETRIES + 1):
+
+        try:
+
+            asyncio.run(
+                _synthesize(
+                    text,
+                    voice,
+                    f"{base_rate:+d}%",
+                    pitch,
+                    audio_path,
+                    words_path
+                )
+            )
+
+            break
+
+        except NoAudioReceived as error:
+
+            last_error = error
+
+            # Remove any partial artifacts so a later attempt (or a later
+            # run) does not reuse an incomplete file.
+
+            for partial_path in (audio_path, words_path):
+
+                try:
+
+                    partial_path.unlink(missing_ok=True)
+
+                except OSError:
+
+                    pass
+
+            if attempt < MAX_SYNTHESIS_RETRIES:
+
+                delay = SYNTHESIS_RETRY_BASE_DELAY_SECONDS * attempt
+
+                report(
+                    f"Narration audio not received on attempt {attempt} "
+                    f"of {MAX_SYNTHESIS_RETRIES}; retrying in "
+                    f"{delay:.0f}s..."
+                )
+
+                time.sleep(delay)
+
+                continue
+
+            raise NarrationError(
+                "Narration audio could not be synthesized after "
+                f"{MAX_SYNTHESIS_RETRIES} attempts. Verify the voice, "
+                "rate, and pitch settings, and that the Edge TTS "
+                "service (speech.platform.bing.com) is reachable: "
+                f"{last_error}"
+            )
 
     duration = _audio_duration(
         audio_path
