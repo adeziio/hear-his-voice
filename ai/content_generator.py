@@ -2447,7 +2447,11 @@ class ContentGenerator(
             "Accept one meaningful beat in its resolved context, not necessarily every "
             "action, participant or detail of a chunk. Dialogue may be illustrated by "
             "the actual conversation or a relevant listener reaction, not by acting "
-            "out the words of a rhetorical question. Contextual states can be shown "
+            "out the words of a rhetorical question. Do not require the prompt to "
+            "visually reproduce exact dialogue as on-screen text, a written scroll, "
+            "or a literal enactment of every clause in a quotation. Showing the correct "
+            "speaker and recipient in the correct story situation can be sufficient. "
+            "Contextual states can be shown "
             "without proving duration. Symbolic or atmospheric imagery is acceptable "
             "when clearly connected to the governing event. Allow ordinary plausible "
             "background details, artistic flexibility, and partial coverage.\n"
@@ -2926,14 +2930,25 @@ class ContentGenerator(
                 segment_start=segment_start, segment_stop=segment_stop,
             )
             review_feedback = None
+            review_errors = {}
             review_round = 0
             while True:
                 review_prompt = prompt
                 if review_feedback:
                     review_prompt += (
                         "\n\nPREVIOUS BATCH AUDIT WAS INVALID\n"
-                        + review_feedback
-                        + "\nReturn a complete replacement audit for only these targets. "
+                        + "Most recent validation error: " + review_feedback
+                        + "\nValidation errors to avoid repeating (with occurrence counts):\n"
+                        + "\n".join(
+                            f"- {error} ({count} occurrence(s))"
+                            for error, count in review_errors.items()
+                        )
+                        + f"\nReturn a complete replacement audit for targets {sorted(expected)}. "
+                        "Correct the latest error and all earlier validation errors. "
+                        "Before returning, check the required fields, target indices, "
+                        "boolean verdicts, and consistency of findings against the "
+                        "segment assessments. If an error recurs, change how you "
+                        "construct and check the response rather than repeating it. "
                         "Base each decision on its actual narration and visual prompt. "
                         "Do not revise the visuals or fill in missing events.\n"
                     )
@@ -3007,35 +3022,39 @@ class ContentGenerator(
                         number = item.get("segment_index")
                         if type(number) is not int or number not in rejected:
                             raise ContentGenerationError(
-                                "A finding targets a segment outside this batch or contradicts "
-                                "its passing coverage/repetition assessment. Reconcile the verdicts."
+                                f"Finding for segment {number!r} is invalid; findings may only "
+                                f"target failed assessments {sorted(rejected)} in this batch. "
+                                "Reconcile findings with the actual coverage/repetition verdicts."
                             )
 
                     break
                 except ContentGenerationError as error:
                     review_round += 1
                     review_feedback = str(error)
+                    review_errors[review_feedback] = review_errors.get(review_feedback, 0) + 1
                     self.log(
                         f"Episode-wide visual review batch {segment_start + 1}-{segment_stop} "
                         f"was incomplete or inconsistent on attempt {review_round} "
                         f"({review_feedback}); retrying only this audit without regenerating visuals..."
                     )
 
-            # All indices and verdict fields are structurally valid. Resolve an
-            # ungrounded assessment using the existing individual visual check,
-            # with the actual prompt and full passage, rather than retrying a
-            # batch until the model can reproduce an exact evidence substring.
-            # Do not propagate unsupported batch findings for that segment.
+            # Confirm coverage failures with the existing individual verifier.
+            # Do not regenerate an acceptable shot solely on a batch verdict.
+            # The dedicated adjacent-pair audit below decides repetition.
             for number in sorted(expected):
                 item = reviews_by_segment[number]
-                if number in ungrounded:
+                if number in ungrounded or not item["beat_is_represented"]:
                     visual = visuals[number - 1]
                     query = (
                         str(visual.get("search_query") or "").strip()
                         if isinstance(visual, dict) else str(visual or "").strip()
                     )
+                    reason_label = (
+                        "audit evidence was not grounded" if number in ungrounded
+                        else "batch coverage failed"
+                    )
                     self.log(
-                        f"Episode-wide segment {number} audit evidence was not grounded; "
+                        f"Episode-wide segment {number} {reason_label}; "
                         "rechecking the existing visual with the individual verifier."
                     )
                     aligned, reason = self.verify_visual(
@@ -3057,17 +3076,11 @@ class ContentGenerator(
                     f"represented={item['beat_is_represented']}, "
                     f"materially repetitive={item['materially_repetitive']}."
                 )
-                if number in rejected:
-                    issue = item.get("issue") or (
-                        "The shot materially repeats an earlier composition. "
-                        "Reframe the same supported story moment."
-                        if item["beat_is_represented"] else
-                        "The shot does not faithfully represent the assigned moment."
+                if item["materially_repetitive"]:
+                    self.log(
+                        f"Episode-wide segment {number} repetition concern noted; "
+                        "deferring the final repetition decision to the adjacent-pair audit."
                     )
-                    add_finding(number, issue, item.get("suggested_focus"))
-            for item in raw_findings:
-                if item["segment_index"] not in ungrounded:
-                    add_finding(item["segment_index"], item.get("issue"), item.get("suggested_focus"))
             if not verdict["passes"] and not rejected:
                 self.log(
                     "WARNING: Visual story-beat batch reported passes=false "
