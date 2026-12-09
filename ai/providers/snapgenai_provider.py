@@ -1,7 +1,9 @@
 import os
+import re
 import random
 import shutil
 import time
+import sys
 
 from pathlib import Path
 
@@ -50,9 +52,52 @@ class SnapGenAiError(
         )
 
 
+class SnapGenAiOutOfGenerations(
+    SnapGenAiError
+):
+
+    """
+    Raised when every SnapGenAI model is out of free video
+    generations for today and there is nothing left to fall back
+    on. The job stops here instead of silently skipping the clip.
+    """
+
+    def __init__(
+        self,
+        message
+    ):
+
+        super().__init__(
+            message
+        )
+
+
 XPATH_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 XPATH_LOWER = "abcdefghijklmnopqrstuvwxyz"
+
+# Signals that the current SnapGenAI model has no free generations
+# left today (the website shows "0/5 free videos left today" on the
+# generation page). An "N / M" counter only counts as exhausted when
+# N is 0; plain-word signals always count.
+_OUT_OF_GENERATIONS_PATTERNS = (
+    re.compile(
+        r"(\d+)\s*/\s*\d+\s*free\s+videos",
+        re.I
+    ),
+    re.compile(
+        r"(\d+)\s*free\s+videos?\s+left\s+today",
+        re.I
+    ),
+    re.compile(
+        r"no\s+free\s+videos?\s+left",
+        re.I
+    ),
+    re.compile(
+        r"out\s+of\s+free\s+videos?",
+        re.I
+    ),
+)
 
 PROMPT_SELECTORS = [
     "textarea",
@@ -220,14 +265,36 @@ class SnapGenAiProvider:
 
             self.settings = {}
 
-        # The config now organizes snapgenai settings under a model
-        # selector with shared settings at the parent level. Pick the
-        # sub-config for the configured model (defaulting to "muse")
-        # and merge it with the parent's shared settings so all
-        # subsequent _setting reads point at the right model's options.
-        model = self.settings.get("model", "muse")
-        model_config = self.settings.get(model, {})
-        self.settings = {**self.settings, **model_config}
+        # Keep the raw settings so each configured model can be applied
+        # independently when the current model's daily quota runs out.
+        self._snapgenai_raw = dict(self.settings)
+
+        # The configured list is the sole source of model names and order.
+        configured_models = self.settings.get("models")
+        if (
+            not isinstance(configured_models, list)
+            or not configured_models
+            or any(
+                not isinstance(model, str) or not model.strip()
+                for model in configured_models
+            )
+        ):
+
+            raise SnapGenAiError(
+                "SnapGenAI models must be a non-empty list of model names. "
+                "Set models.video_model.snapgenai.models "
+                "in config/ai_models.json."
+            )
+
+        self._snapgenai_models = [
+            model.strip()
+            for model in configured_models
+        ]
+
+        # Apply the first model: shared settings plus that model's
+        # sub-config, so all subsequent _setting reads point at the
+        # right model's options.
+        self._apply_model(self._snapgenai_models[0])
 
         self.progress_callback = (
             progress_callback
@@ -371,6 +438,59 @@ class SnapGenAiProvider:
             "yes",
             "on"
         )
+
+    def _apply_model(
+        self,
+        model
+    ):
+
+        # Rebuild self.settings for a specific model: shared scalars
+        # first, then that model's sub-config on top. Used at
+        # startup and whenever the daily free-video quota forces a
+        # model switch to the next configured model.
+
+        model = str(
+            model
+        ).strip()
+
+        if model not in self._snapgenai_models:
+
+            raise SnapGenAiError(
+                "SnapGenAI model is not in the configured models list."
+            )
+
+        raw = self._snapgenai_raw
+
+        if not isinstance(
+            raw,
+            dict
+        ):
+
+            raw = {}
+
+        shared = {
+            key: value
+            for key, value in raw.items()
+            if not isinstance(value, dict)
+        }
+
+        model_config = raw.get(
+            model,
+            {}
+        )
+
+        if not isinstance(
+            model_config,
+            dict
+        ):
+
+            model_config = {}
+
+        self.settings = {
+            **shared,
+            **model_config,
+            "model": model
+        }
 
     def _base_url(
         self
@@ -1651,6 +1771,57 @@ class SnapGenAiProvider:
             15
         )
 
+    def _free_videos_exhausted(
+        self,
+        driver
+    ):
+
+        # True when the generation page shows that today's free
+        # video quota for the current model is used up, for example
+        # "0/5 free videos left today". Polls briefly because the
+        # counter may render client-side after the page shell loads.
+        # Returns False when no quota signal is visible at all: we
+        # only switch models on an explicit out-of-quota message,
+        # never on a guess.
+
+        deadline = time.monotonic() + 10
+
+        while time.monotonic() < deadline:
+
+            try:
+
+                body = str(
+                    driver.find_element(
+                        By.TAG_NAME,
+                        "body"
+                    ).text
+                    or ""
+                )
+
+            except WebDriverException:
+
+                time.sleep(0.5)
+
+                continue
+
+            for pattern in _OUT_OF_GENERATIONS_PATTERNS:
+
+                match = pattern.search(body)
+
+                if match is None:
+
+                    continue
+
+                if match.lastindex:
+
+                    return match.group(1) == "0"
+
+                return True
+
+            time.sleep(0.5)
+
+        return False
+
     def _open_generation_page(
         self,
         driver
@@ -2444,122 +2615,163 @@ class SnapGenAiProvider:
             self._download_directory()
         )
 
-        driver = self._create_driver(
-            download_directory
-        )
+        # Try only configured models, in their configured order.
+        candidates = list(self._snapgenai_models)
 
-        try:
+        downloaded_file = None
 
-            self._focus_snapgenai_tab(
-                driver
+        for model in candidates:
+
+            self._apply_model(model)
+
+            self._notify(
+                f"SnapGenAI: trying model {model}..."
             )
 
-            self._open_generation_page(
-                driver
+            driver = self._create_driver(
+                download_directory
             )
 
-            self._human_pause()
+            try:
 
-            # Select aspect ratio when configured
-            if self._setting("aspect_ratio_target"):
-                self._select_page_option(
-                    driver,
-                    "aspect ratio",
-                    self._setting("aspect_ratio_target"),
-                    "aspect_ratio_button_selector",
-                    "aspect_ratio_timeout_seconds",
-                    15
+                self._focus_snapgenai_tab(
+                    driver
                 )
+
+                self._open_generation_page(
+                    driver
+                )
+
+                # The website shows "0/5 free videos left today"
+                # when today's quota for this model is used up:
+                # switch models instead of submitting into a dead
+                # end.
+                if self._free_videos_exhausted(
+                    driver
+                ):
+
+                    self._notify(
+                        f"SnapGenAI model {model} is out of free "
+                        "generations for today; switching to the "
+                        "next model..."
+                    )
+
+                    continue
+
                 self._human_pause()
 
-            # Select duration when configured (grok-lite)
-            if self._setting("duration_target"):
-                self._select_page_option(
+                # Select aspect ratio when configured
+                if self._setting("aspect_ratio_target"):
+                    self._select_page_option(
+                        driver,
+                        "aspect ratio",
+                        self._setting("aspect_ratio_target"),
+                        "aspect_ratio_button_selector",
+                        "aspect_ratio_timeout_seconds",
+                        15
+                    )
+                    self._human_pause()
+
+                # Select duration when configured
+                if self._setting("duration_target"):
+                    self._select_page_option(
+                        driver,
+                        "duration",
+                        self._setting("duration_target"),
+                        "duration_button_selector",
+                        "duration_timeout_seconds",
+                        15
+                    )
+                    self._human_pause()
+
+                # Select resolution when configured
+                if self._setting("resolution_target"):
+                    self._select_page_option(
+                        driver,
+                        "resolution",
+                        self._setting("resolution_target"),
+                        "resolution_button_selector",
+                        "resolution_timeout_seconds",
+                        15
+                    )
+                    self._human_pause()
+
+
+                self._enter_prompt(
                     driver,
-                    "duration",
-                    self._setting("duration_target"),
-                    "duration_button_selector",
-                    "duration_timeout_seconds",
-                    15
+                    prompt
                 )
+
                 self._human_pause()
 
-            # Select resolution when configured (grok-lite)
-            if self._setting("resolution_target"):
-                self._select_page_option(
-                    driver,
-                    "resolution",
-                    self._setting("resolution_target"),
-                    "resolution_button_selector",
-                    "resolution_timeout_seconds",
-                    15
+                # Deliberately pause after typing the prompt and
+                # before clicking submit so the automated flow reads
+                # less like a script.
+
+                self._submit_generation(
+                    driver
                 )
+
                 self._human_pause()
 
+                # No retry/resubmission happens after the prompt is
+                # submitted. If a login form/tab appears it is handled
+                # once; after that we simply wait for the generation to
+                # finish and the download button to appear.
 
-            self._enter_prompt(
-                driver,
-                prompt
-            )
-
-            self._human_pause()
-
-            # Deliberately pause after typing the prompt and
-            # before clicking submit so the automated flow reads
-            # less like a script.
-
-            self._submit_generation(
-                driver
-            )
-
-            self._human_pause()
-
-            # No retry/resubmission happens after the prompt is
-            # submitted. If a login form/tab appears it is handled
-            # once; after that we simply wait for the generation to
-            # finish and the download button to appear.
-
-            self._handle_login_if_needed(
-                driver,
-                email,
-                password
-            )
-
-            self._human_pause()
-
-            # Stay on the same generation screen and wait
-            # indefinitely for the Download Video button to
-            # appear. No history page, no refresh, no modal.
-
-            self._wait_for_generation(
-                driver
-            )
-
-            self._human_pause()
-
-            downloaded_file = (
-                self._download_result(
+                self._handle_login_if_needed(
                     driver,
-                    download_directory
+                    email,
+                    password
                 )
+
+                self._human_pause()
+
+                # Stay on the same generation screen and wait
+                # indefinitely for the Download Video button to
+                # appear. No history page, no refresh, no modal.
+
+                self._wait_for_generation(
+                    driver
+                )
+
+                self._human_pause()
+
+                downloaded_file = (
+                    self._download_result(
+                        driver,
+                        download_directory
+                    )
+                )
+
+                break
+
+            finally:
+
+                # In attach mode the browser belongs to the user and is
+                # reused for the session, cookies, and state, so it must
+                # be left running. Only a Selenium-launched Chrome is
+                # closed here.
+
+                if not self._attach_to_existing_chrome():
+
+                    try:
+
+                        driver.quit()
+
+                    except WebDriverException:
+
+                        pass
+
+        if downloaded_file is None:
+
+            raise SnapGenAiOutOfGenerations(
+                "SnapGenAI is out of free video generations for "
+                "today on every configured model "
+                f"({', '.join(candidates)}). Nothing else to fall "
+                "back to until the daily quota resets. Stopping "
+                "the generation process."
             )
-
-        finally:
-
-            # In attach mode the browser belongs to the user and is
-            # reused for the session, cookies, and state, so it must
-            # be left running. Only a Selenium-launched Chrome is
-            # closed here.
-
-            if not self._attach_to_existing_chrome():
-
-                try:
-
-                    driver.quit()
-
-                except WebDriverException:
-
-                    pass
 
         staging_path = (
             output_path.parent

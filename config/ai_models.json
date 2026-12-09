@@ -16,7 +16,7 @@
         "video_model": {
             "provider": "snapgenai",
             "snapgenai": {
-                "model": "muse",
+                "models": ["muse", "grok-lite"],
                 "duration": "10s",
                 "headless": false,
                 "attach_to_existing_chrome": true,

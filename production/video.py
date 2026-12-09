@@ -342,13 +342,7 @@ class ProductionPipeline:
         # only the captions/ folder to force regeneration. Cues are
         # still built in memory from the narration word timings so the
         # composer always has them.
-        if captions_path.is_file() and captions_path.stat().st_size > 0:
-
-            print(
-                "Captions already exist; reusing existing file."
-            )
-
-        else:
+        if not (captions_path.is_file() and captions_path.stat().st_size > 0):
 
             captions_path = write_srt(
                 cues,
