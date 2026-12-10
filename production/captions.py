@@ -27,8 +27,10 @@ def build_caption_cues(
         current_words.append({
             "word": text,
             "start": float(word["start"]),
-            "end": float(word["end"])
+            "end": float(word["end"]),
         })
+        if "_source_index" in word:
+            current_words[-1]["_source_index"] = word["_source_index"]
 
         source_index = word.get("_source_index")
         if sentence_end_indices is not None:
@@ -70,8 +72,28 @@ def restore_narration_word_text(words, narration_text=None):
         return list(words)
 
     source_tokens = str(narration_text).split()
+
+    # Edge-tts splits words on dash characters (e.g. "it—now" becomes two
+    # timed words "it" and "now"). Split source tokens on the same dash
+    # characters so each timed word matches a single source piece, while
+    # tracking each piece's original token index so sentence-boundary
+    # lookup (which indexes the unsplit source tokens) stays consistent.
+    dash_chars = ("\u2014", "\u2013", "\u2212")
+    atomic_pieces = []  # list of (piece_text, original_token_index)
+    for orig_index, token in enumerate(source_tokens):
+        parts = re.split(r"([\u2014\u2013\u2212])", token)
+        pos = 0
+        while pos < len(parts):
+            piece = parts[pos]
+            pos += 1
+            if pos < len(parts) and parts[pos] in dash_chars:
+                piece = piece + parts[pos]
+                pos += 1
+            if piece:
+                atomic_pieces.append((piece, orig_index))
+
     restored = []
-    source_index = 0
+    piece_index = 0
 
     for word in words:
         timed_text = str(word.get("word", "")).strip()
@@ -79,22 +101,23 @@ def restore_narration_word_text(words, narration_text=None):
             continue
 
         timed_key = _word_key(timed_text)
-        match_index = None
+        match_piece = None
 
-        for index in range(source_index, len(source_tokens)):
-            if _word_key(source_tokens[index]) == timed_key:
-                match_index = index
+        for index in range(piece_index, len(atomic_pieces)):
+            if _word_key(atomic_pieces[index][0]) == timed_key:
+                match_piece = index
                 break
 
-        if match_index is None:
+        if match_piece is None:
             restored.append(dict(word))
             continue
 
+        piece_text, orig_index = atomic_pieces[match_piece]
         restored_word = dict(word)
-        restored_word["word"] = source_tokens[match_index]
-        restored_word["_source_index"] = match_index
+        restored_word["word"] = piece_text
+        restored_word["_source_index"] = orig_index
         restored.append(restored_word)
-        source_index = match_index + 1
+        piece_index = match_piece + 1
 
     return restored
 
@@ -159,7 +182,21 @@ def _sentence_end_indices(source_text):
 
 
 def _make_cue(words):
-    text = " ".join(word["word"] for word in words)
+    text = ""
+    for i, word in enumerate(words):
+        if i == 0:
+            text = word["word"]
+        else:
+            prev = words[i - 1]
+            same_source = (
+                "_source_index" in word
+                and "_source_index" in prev
+                and word["_source_index"] == prev["_source_index"]
+            )
+            if same_source:
+                text += word["word"]
+            else:
+                text += " " + word["word"]
     return {
         "start": round(words[0]["start"], 3),
         "end": round(words[-1]["end"], 3),
