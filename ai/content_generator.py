@@ -373,10 +373,19 @@ NARRATION_VERIFICATION_SCHEMA = {
 NARRATION_STORYTELLING_SCHEMA = {
     "type": "object",
     "properties": {
-        "passes": {"type": "boolean"},
-        "issues": {"type": "string"},
+        "natural_delivery": {"type": "boolean"},
+        "originality": {"type": "boolean"},
+        "no_redundancy": {"type": "boolean"},
+        "ending_assessment": {"type": "string"},
+        "delivery_issues": {"type": "string"},
+        "originality_issues": {"type": "string"},
+        "redundancy_issues": {"type": "string"},
     },
-    "required": ["passes", "issues"],
+    "required": [
+        "natural_delivery", "originality", "no_redundancy", "ending_assessment",
+        "delivery_issues", "originality_issues", "redundancy_issues",
+    ],
+    "additionalProperties": False,
 }
 
 
@@ -774,13 +783,15 @@ _VISUAL_TEXT_STOP_WORDS = frozenset({
 })
 
 
-def _scan_quoted_spans(text):
+def _scan_quoted_spans(text, continuation_positions=None):
     """Return nested quoted spans and report genuinely unbalanced quotes.
 
     Quote style is intentionally flexible: straight, curly, single, and
     double marks are accepted at any nesting level. The checker enforces
     balanced, correctly paired marks, not typographic preferences. Apostrophes
     inside contractions and possessives are treated as ordinary characters.
+    Only the source-continuation recovery path supplies continuation_positions;
+    the default scan remains strict.
     """
     value = str(text or "")
     stack = []
@@ -824,6 +835,19 @@ def _scan_quoted_spans(text):
                 continue
 
         if char in ("“", "‘"):
+            # WEBC may reopen an ongoing speech at a paragraph boundary.
+            # Passage retrieval and narration cleaning can flatten that boundary.
+            # Record only a repeated opening after a paragraph/sentence break;
+            # never manufacture a closing mark or relax the normal strict scan.
+            if (
+                continuation_positions is not None
+                and char == "“"
+                and stack and stack[-1]["opening"] == char
+                and previous.isspace()
+                and re.search(r"(?:[.!?][”’)]*\s+|\n[ \t]*)$", value[:index])
+            ):
+                continuation_positions.append(index)
+                continue
             stack.append({
                 "opening": char,
                 "closing": {"“": "”", "‘": "’"}[char],
@@ -877,9 +901,65 @@ def _scan_quoted_spans(text):
     return spans, problems
 
 
+def _normalize_source_quote_continuations(source_text, narration=None):
+    """Remove redundant WEBC paragraph openers from a working copy only.
+
+    Recover only when ignoring continuation marks yields balanced source
+    quotations. For a generated narration, also require the affected quoted
+    words and punctuation (including the continuation marks) to match an
+    actual source speech, ignoring whitespace. Genuine unbalanced quotations
+    and changed words remain subject to the existing strict checks.
+    """
+    source = str(source_text or "")
+    value = source if narration is None else str(narration or "")
+    if not _scan_quoted_spans(source)[1]:
+        return value
+
+    source_positions = []
+    source_spans, problems = _scan_quoted_spans(source, source_positions)
+    if problems or not source_positions:
+        return value
+
+    def without_continuations(text, positions):
+        positions = set(positions)
+        return "".join(char for index, char in enumerate(text) if index not in positions)
+
+    if narration is None:
+        return without_continuations(source, source_positions)
+    if not _scan_quoted_spans(value)[1]:
+        return value
+
+    narration_positions = []
+    narration_spans, problems = _scan_quoted_spans(value, narration_positions)
+    if problems or not narration_positions:
+        return value
+
+    # Mark only recognized continuation positions for comparison, so an
+    # ordinary nested quotation cannot be mistaken for a paragraph opener.
+    def comparison_text(text, start, end, positions):
+        positions = set(positions)
+        return " ".join("".join(
+            "\x00" if index in positions else text[index]
+            for index in range(start, end)
+        ).split())
+
+    source_speeches = [
+        comparison_text(source, start, end, source_positions)
+        for _quoted, start, end in source_spans
+        if any(start <= position < end for position in source_positions)
+    ]
+    for _quoted, start, end in narration_spans:
+        if any(start <= position < end for position in narration_positions):
+            quoted = comparison_text(value, start, end, narration_positions)
+            if not any(quoted in speech for speech in source_speeches):
+                return value
+
+    return without_continuations(value, narration_positions)
+
+
 def _source_quote_references(source_text):
     """Map numbered writer references to complete, outer source quotations."""
-    source = str(source_text or "").strip()
+    source = _normalize_source_quote_continuations(source_text).strip()
     spans, problems = _scan_quoted_spans(source)
     if problems:
         return {}
@@ -894,6 +974,54 @@ def _source_quote_references(source_text):
         for index, (start, end) in enumerate(outer, 1)
         if not re.search(r"\(\s*which is\b[^)]*\)", source[start:end], re.IGNORECASE)
     }
+
+
+def _terminal_quote_ending_problem(source_text, narration):
+    """Enforce the writer's ending contract for a complete final source speech.
+
+    When the passage ends in direct speech and the telling reproduces that
+    entire final quotation, no further source event remains to narrate after
+    it. Put attribution/context before the speech and end with its last words.
+    This deliberately does not guess semantic repetition for paraphrased or
+    partial sayings, or for passages with source prose after the final quote.
+    Those cases remain the contextual storytelling reviewer's responsibility.
+    Never trim the narration automatically: regenerate with specific feedback.
+    """
+    source = _normalize_source_quote_continuations(source_text).strip()
+    value = str(narration or "").strip()
+    source_spans, source_problems = _scan_quoted_spans(source)
+    narration_spans, narration_problems = _scan_quoted_spans(value)
+    if source_problems or narration_problems:
+        return ""
+
+    # Only a complete, outer quotation at the actual end of the source.
+    terminal = next((
+        quoted for quoted, start, end in source_spans
+        if not source[end + 1:].strip(" .!?\t\r\n")
+        and not any(other_start < start and other_end > end
+                    for _, other_start, other_end in source_spans)
+    ), None)
+    if not terminal:
+        return ""
+
+    terminal_words = _normalize_words(terminal)
+    for quoted, start, end in narration_spans:
+        if _normalize_words(quoted) != terminal_words:
+            continue
+        if any(other_start < start and other_end > end
+               for _, other_start, other_end in narration_spans):
+            continue
+        tail = value[end + 1:].strip()
+        if _normalize_words(tail):
+            return (
+                "The entire final source quotation has already been delivered, "
+                "but the narration continues with: " + repr(tail) + ". "
+                "End at the closing quotation. Remove the extra conclusion; "
+                "place any necessary attribution or still-missing source context "
+                "before the final speech. Preserve every distinct source beat "
+                "and the full exact quotation."
+            )
+    return ""
 
 
 def _closest_source_quote_excerpt(source_text, quoted_words):
@@ -974,7 +1102,7 @@ def narration_quote_completeness_problems(source_text, narration):
     deterministic check only applies when the source itself marks the speech
     with quotation marks; otherwise it leaves the decision to the LLM reviewer.
     """
-    source = str(source_text or "")
+    source = _normalize_source_quote_continuations(source_text)
     source_spans, _source_structure_problems = _scan_quoted_spans(source)
     narration_spans, _narration_structure_problems = _scan_quoted_spans(narration)
     if not source_spans or not narration_spans:
@@ -1050,7 +1178,7 @@ def narration_quote_style_problems(source_text, narration):
     embedded source single quotations retain curly single marks. This validates
     typography only and never changes or relaxes the spoken-word checks.
     """
-    source = str(source_text or "")
+    source = _normalize_source_quote_continuations(source_text)
     spoken = str(narration or "")
     source_spans, _ = _scan_quoted_spans(source)
     narration_spans, _ = _scan_quoted_spans(spoken)
@@ -1119,7 +1247,7 @@ def narration_quote_problems(source_text, narration):
     end on complete source-sentence boundaries rather than clipping a saying.
     """
     spans, problems = _scan_quoted_spans(narration)
-    source = str(source_text or "")
+    source = _normalize_source_quote_continuations(source_text)
     source_variants = [
         _normalize_words(source),
         _normalize_words(re.sub(
@@ -2000,10 +2128,7 @@ class ContentGenerator(
             "Make the chosen moment concrete and recognizable. If the segment "
             "contains several actions, select ONE important, visually clear "
             "action or moment and depict that well; the clip does not need to "
-            "cover the other actions in the same segment. For quoted speech or a "
-            "continuing conversation spread across adjacent segments, keep the speaker, "
-            "listener, and established setting continuous unless the narration itself "
-            "clearly changes the location or participants. Include the people, "
+            "cover the other actions in the same segment. For quoted speech or a continuing conversation spread across adjacent segments, keep the speaker, listener, and established setting continuous unless the narration itself clearly changes the location or participants. Include the people, "
             "objects, or setting needed to make the selected moment understandable, "
             "but do not force every named person into the shot. A relevant symbolic "
             "or contextual image is also acceptable when it meaningfully represents "
@@ -3964,7 +4089,7 @@ class ContentGenerator(
         )
 
         # The writer chooses where to quote; Python supplies the exact words.
-        source_text = str(scripture.get("text") or "").strip()
+        source_text = _normalize_source_quote_continuations(scripture.get("text")).strip()
         quote_references = _source_quote_references(source_text)
         source_quotes_section = ""
         if quote_references:
@@ -4047,6 +4172,17 @@ class ContentGenerator(
             "storytelling voice. Reasonable dramatic and contextual details that naturally "
             "support the events are welcome, even when not explicitly stated. Do not introduce "
             "unrelated actions or events, contradict Scripture, or materially alter its meaning.\n"
+            "Carry the story forward without unnecessary repetition. Once an event or "
+            "teaching has been fully conveyed, including through a direct quotation, "
+            "do not retell it in different words merely to emphasize it or fill time. "
+            "End naturally with the passage's final event, saying, or outcome; do not "
+            "append a recap, moral, or closing commentary that merely restates earlier "
+            "content. Preserve repetition that is meaningful in the source itself, "
+            "and allow brief transitions or attribution that help the listener follow "
+            "the passage. Do not remove a distinct source beat or shorten a valid "
+            "quotation to avoid repetition. If you reproduce the entire final "
+            "quotation of a passage that ends in direct speech, place attribution "
+            "and necessary context before it and end with that quotation.\n"
             "When you use a direct quote, copy the complete relevant saying "
             "exactly from source_text. Never omit, replace, add, or paraphrase "
             "any word inside quotation marks. Start and end selected quotations "
@@ -4150,6 +4286,15 @@ class ContentGenerator(
                 "All other narration is ordinary spoken prose."
             )
 
+        prompt += (
+            "\n\nFINAL STORYTELLING CHECK BEFORE RETURNING: Read the ending "
+            "against the final source beat. Do not repeat a quoted teaching in "
+            "narrator prose to make the retelling sound more original. If the "
+            "final source speech is quoted in full, finish with it; do not append "
+            "a recap or reflection. Verify that every material earlier event and "
+            "named source attribution is still present, including completed acts "
+            "rather than merely intentions or requests."
+        )
         return prompt
 
     def build_narration_verification_prompt(
@@ -4274,7 +4419,8 @@ class ContentGenerator(
             "accuracy, completeness, speaker attribution, and exact quotations. "
             "Your task is to decide whether it tells the passage naturally and "
             "engagingly in original spoken prose, rather than reading the source "
-            "back almost word for word.\n\n"
+            "back almost word for word, and whether the telling progresses without "
+            "substantial redundant recaps or closing commentary.\n\n"
             "SOURCE PASSAGE\n"
             + str(scripture.get("text") or "").strip()
             + "\n\nNARRATION TO REVIEW\n"
@@ -4306,9 +4452,15 @@ class ContentGenerator(
             "- The delivery should sound clear and natural when read aloud. It "
             "may be vivid and engaging, with reasonable dramatic or contextual details "
             "that support the passage. Do not introduce invented dialogue, unrelated events, "
-            "or materially distorted motives or meaning. Do not demand theatrical or sensational language.\n\n"
+            "or materially distorted motives or meaning. Do not demand theatrical or sensational language.\n"
+            "- Each part of the telling should advance the passage or provide useful "
+            "context. Once a story beat or teaching is fully conveyed, including in "
+            "direct speech, do not unnecessarily restate it in the narrator's voice. "
+            "End naturally at the passage's final event, saying, or outcome. Brief "
+            "transitions, attribution, and meaningful repetition present in the source "
+            "are acceptable.\n\n"
             "WHEN TO REJECT\n"
-            "Reject only when the unquoted narration is clearly and substantially "
+            "Reject when the unquoted narration is clearly and substantially "
             "a source-text read-through: for example, when substantial portions "
             "of the non-quoted prose repeatedly preserve the source's sentence "
             "construction and clause-by-clause phrasing with only minor substitutions, "
@@ -4323,14 +4475,42 @@ class ContentGenerator(
             "order, biblical terminology may be retained, and a short passage may "
             "leave limited room for rewording. Do not use a numerical overlap score, "
             "percentage, word-count threshold, or requirement that every sentence "
-            "be rewritten. Borderline cases pass.\n\n"
-            "RETURN EXACTLY ONE JSON OBJECT\n"
-            "- passes: true when the narration is a natural, sufficiently original "
-            "telling for this kind of passage; otherwise false.\n"
-            "- issues: when false, identify the sustained pattern across the "
-            "unquoted narration and cite representative substantial portions. "
-            "Do not fail based only on isolated phrases. Ask for more natural spoken "
-            "retelling without dropping content. When true, return an empty string.\n"
+            "be rewritten. These source-overlap criteria apply to originality, not "
+            "to the separate redundancy criterion below. Borderline cases pass.\n"
+            "Independently reject substantial redundant narration, even if the "
+            "wording is original: for example, a closing recap that repeats several "
+            "events or teachings already fully conveyed in earlier narration or "
+            "direct quotations, without adding a distinct source beat or useful "
+            "context. Compare meaning within the narration, including its quoted "
+            "speech, rather than requiring repeated words. Do not penalize the "
+            "valid quotation itself, source-required repetition, distinct later "
+            "events or teachings, or brief natural transitions. Do not require "
+            "a shorter episode or impose a word-count threshold. Borderline cases pass.\n\n"
+            "INDEPENDENT DECISIONS - NO TRADEOFFS\n"
+            "First identify the final distinct source event or saying, where it "
+            "is delivered in the narration, and whether any later narrator prose "
+            "merely restates earlier content. Check for paraphrased repetitions "
+            "throughout the narration, including introductions that repeat the "
+            "following quotation. A substantial recap fails redundancy even if "
+            "the prose is original, accurate, and engaging. Do not treat extra "
+            "commentary as evidence of originality.\n\n"
+            "RETURN EXACTLY ONE JSON OBJECT with all of these fields:\n"
+            "- ending_assessment: a brief, non-empty explanation identifying the "
+            "final source beat, its location in the narration, and what the "
+            "narration adds after that point, if anything.\n"
+            "- no_redundancy: true only if there is no substantial unnecessary "
+            "repetition or recap; otherwise false.\n"
+            "- redundancy_issues: if false, identify the earlier content and the "
+            "later restatement and what redundant prose should be removed. "
+            "Preserve distinct source beats and valid quotations. If true, empty.\n"
+            "- originality: true only if the unquoted prose is sufficiently "
+            "original for the passage type; otherwise false.\n"
+            "- originality_issues: if false, cite the sustained source overlap "
+            "and how to retell naturally without dropping content; if true, empty.\n"
+            "- natural_delivery: true only if the telling sounds natural aloud; "
+            "otherwise false.\n"
+            "- delivery_issues: if false, explain the sustained delivery problem; "
+            "if true, empty. All three booleans are independent.\n"
         )
 
     def verify_narration_storytelling(
@@ -4359,14 +4539,35 @@ class ContentGenerator(
         except ContentGenerationError:
             return False, "The storytelling check returned no parseable verdict."
 
-        if not isinstance(verdict, dict) or not isinstance(verdict.get("passes"), bool):
-            return False, "The storytelling check did not return an explicit boolean verdict."
+        criteria = (
+            ("no_redundancy", "redundancy_issues", "Narration redundancy",
+             "Remove substantial redundant restatements, including recaps of direct quotations."),
+            ("originality", "originality_issues", "Storytelling originality",
+             "Retell unquoted prose naturally without mechanically copying the source."),
+            ("natural_delivery", "delivery_issues", "Natural delivery",
+             "Use connected, natural spoken prose appropriate to the passage."),
+        )
+        if not isinstance(verdict, dict):
+            return False, "The storytelling check returned no parseable verdict."
+        if (not isinstance(verdict.get("ending_assessment"), str)
+                or not verdict["ending_assessment"].strip()):
+            return False, "The storytelling check did not assess the ending."
+        for key, issue_key, _category, _default in criteria:
+            if not isinstance(verdict.get(key), bool) or not isinstance(verdict.get(issue_key), str):
+                return False, f"The storytelling check did not return a valid {key} assessment."
 
-        if verdict["passes"]:
-            return True, ""
-
-        issues = str(verdict.get("issues") or "").strip()
-        return False, issues or "The unquoted narration reads too much like the source instead of natural storytelling."
+        issues = []
+        for key, issue_key, category, default in criteria:
+            detail = " ".join(verdict[issue_key].split())
+            # A claimed pass with stated defects is inconsistent, not approval.
+            if not verdict[key] or detail:
+                issues.append(f"{category}: {detail or default}")
+        self.log(
+            "Narration storytelling review: "
+            + ", ".join(f"{key}={verdict[key]}" for key, *_ in criteria)
+            + "; ending=" + " ".join(verdict["ending_assessment"].split())
+        )
+        return not issues, "\n".join(issues)
 
     def verify_narration_coverage(
         self,
@@ -4399,8 +4600,11 @@ class ContentGenerator(
             "A neutral description or reasonable contextual identification "
             "is not an omission. Check whether an important cause, relationship, or "
             "circumstance is lost in a way that materially changes the story or meaning. "
-            "Check distinct events separately, but accept equivalent phrasing and natural "
-            "compression that preserves their meaning.\n\n"
+            "Check distinct events separately, including whether a completed act "
+            "is actually narrated rather than only sought or intended. Preserve "
+            "named attributions when they establish the connection to a prophecy "
+            "or testimony. Accept equivalent phrasing and natural compression "
+            "that preserves their meaning.\n\n"
             "This is a purposeful retelling, not a full read-through: do not "
             "reject the omission of repetitive wording, minor incidental "
             "details, or stylistic phrasing that does not change the story. "
@@ -4459,6 +4663,10 @@ class ContentGenerator(
         )
         if deterministic_issues:
             return False, "\n".join(deterministic_issues)
+
+        ending_problem = _terminal_quote_ending_problem(scripture.get("text", ""), narration)
+        if ending_problem:
+            return False, "STORYTELLING QUALITY: Narration ending: " + ending_problem
 
         complete, coverage_issues = self.verify_narration_coverage(
             scripture,
@@ -4715,6 +4923,10 @@ class ContentGenerator(
                 self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
                 continue
             narration = normalize_typographic_punctuation(narration)
+            narration = _normalize_source_quote_continuations(
+                scripture.get("text", ""), narration
+            )
+            narration = " ".join(narration.split())
             narration = repair_quote_spacing_and_terminal_punctuation(narration)
 
             deterministic_issues = (
@@ -4765,10 +4977,17 @@ class ContentGenerator(
                 return narration
 
             if str(issues).startswith("STORYTELLING QUALITY:"):
-                remember_feedback(
-                    "Storytelling originality",
-                    str(issues).split(":", 1)[1].strip(),
-                )
+                # Keep independently failed criteria across retries, so a fix
+                # for originality cannot erase earlier redundancy feedback.
+                for detail in str(issues).split(":", 1)[1].strip().splitlines():
+                    category, separator, message = detail.partition(":")
+                    if separator and category in (
+                        "Narration ending", "Narration redundancy",
+                        "Storytelling originality", "Natural delivery",
+                    ):
+                        remember_feedback(category, message)
+                    else:
+                        remember_feedback("Storytelling verification", detail)
             elif any(
                 marker in str(issues).lower()
                 for marker in ("omits", "omitted", "missing", "incomplete", "coverage")
