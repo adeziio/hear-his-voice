@@ -370,6 +370,58 @@ NARRATION_VERIFICATION_SCHEMA = {
 }
 
 
+# Read the source without a candidate narration to avoid anchoring source
+# interpretation on a generated mistake. Notes are advisory, not Scripture.
+NARRATION_SOURCE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "source_checks": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "evidence": {"type": "string"},
+                    "interpretation": {"type": "string"},
+                },
+                "required": ["evidence", "interpretation"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["source_checks"],
+    "additionalProperties": False,
+}
+
+
+# The accuracy review must explicitly compare actual identities, not labels.
+# The coverage review still uses NARRATION_VERIFICATION_SCHEMA unchanged.
+NARRATION_ACCURACY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "accurate": {"type": "boolean"},
+        "issues": {"type": "string"},
+        "actor_checks": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "event": {"type": "string"},
+                    "source_actor": {"type": "string"},
+                    "narration_actor": {"type": "string"},
+                    "same_identity": {"type": "boolean"},
+                },
+                "required": ["event", "source_actor", "narration_actor", "same_identity"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["accurate", "issues", "actor_checks"],
+    "additionalProperties": False,
+}
+
+
 NARRATION_STORYTELLING_SCHEMA = {
     "type": "object",
     "properties": {
@@ -902,7 +954,7 @@ def _scan_quoted_spans(text, continuation_positions=None):
 
 
 def _normalize_source_quote_continuations(source_text, narration=None):
-    """Remove redundant WEBC paragraph openers from a working copy only.
+    """Normalize source-boundary and paragraph quotation marks on working copies.
 
     Recover only when ignoring continuation marks yields balanced source
     quotations. For a generated narration, also require the affected quoted
@@ -911,6 +963,16 @@ def _normalize_source_quote_continuations(source_text, narration=None):
     and changed words remain subject to the existing strict checks.
     """
     source = str(source_text or "")
+    # A selected passage can begin inside an earlier speech and retain its
+    # closing double mark. Restore the opening delimiter on the source working
+    # copy only, when the first double mark is a closer and adding one opener
+    # makes the entire source balanced. Do not repair unmatched narration marks.
+    first_double = re.search(r'[“”"]', source)
+    if first_double and first_double.group() == "”" and source[:first_double.start()].strip():
+        leading = len(source) - len(source.lstrip())
+        candidate = source[:leading] + "“" + source[leading:]
+        if not _scan_quoted_spans(candidate)[1]:
+            source = candidate
     value = source if narration is None else str(narration or "")
     if not _scan_quoted_spans(source)[1]:
         return value
@@ -975,6 +1037,58 @@ def _source_quote_references(source_text):
         if not re.search(r"\(\s*which is\b[^)]*\)", source[start:end], re.IGNORECASE)
     }
 
+
+def _opening_continued_speech(source_text):
+    """Return the exact leading speech and remaining source for a clipped opening.
+
+    Only use the split when the existing source normalizer recovers a balanced
+    initial quotation and there is subsequent source prose. Never guess a split
+    in a malformed source or in a passage wholly consisting of speech.
+    """
+    raw = str(source_text or "").strip()
+    first = re.search(r'[“”"]', raw)
+    if not first or first.group() != "”" or not raw[:first.start()].strip():
+        return None
+    source = _normalize_source_quote_continuations(raw).strip()
+    spans, errors = _scan_quoted_spans(source)
+    if errors or not spans or not source.startswith("“"):
+        return None
+    _quoted, start, end = spans[0]
+    tail = source[end + 1:].strip()
+    if start != 1 or not tail or source[end] != "”":
+        return None
+    # Keep editorial glosses on the existing quotation path.
+    if re.search(r"\(\s*which is\b[^)]*\)", source[:end + 1], re.IGNORECASE):
+        return None
+    return source[:end + 1], tail
+
+
+
+def _narration_review_source(source_text):
+    """Close a clipped speech introduction on the reviewer/writer working copy.
+
+    The following speech is not part of this selection. Keep the event of
+    speaking; do not manufacture its words or change the stored Scripture.
+    """
+    source = _normalize_source_quote_continuations(source_text).strip()
+    return re.sub(
+        r"\b(spoke|answered|replied|prophesied|declared|exclaimed|cried(?: out)?)\s*,\s*saying\s*[,;:]\s*$",
+        r"\1.", source, flags=re.IGNORECASE,
+    )
+
+
+def _remaining_source_notes(source_notes, body_source):
+    """Keep grounded interpretations of the remaining source, not the opening speech."""
+    body_words = " " + " ".join(_normalize_words(body_source)) + " "
+    lines = []
+    for line in source_notes.splitlines():
+        evidence, separator, _reading = line.partition(" | Reading: ")
+        if not separator or not evidence.startswith("- Source: "):
+            continue
+        words = _normalize_words(evidence[len("- Source: "):])
+        if words and (" " + " ".join(words) + " ") in body_words:
+            lines.append(line)
+    return "\n".join(lines)
 
 def _terminal_quote_ending_problem(source_text, narration):
     """Enforce the writer's ending contract for a complete final source speech.
@@ -1171,13 +1285,8 @@ def _quote_family(opening, closing):
     return None
 
 
-def narration_quote_style_problems(source_text, narration):
-    """Require narration quotations to mirror source single/double nesting.
-
-    Source double quotations are rendered with curly double marks in narration;
-    embedded source single quotations retain curly single marks. This validates
-    typography only and never changes or relaxes the spoken-word checks.
-    """
+def _narration_quote_style_mismatches(source_text, narration):
+    """Find delimiter mismatches and whether the source family is unambiguous."""
     source = _normalize_source_quote_continuations(source_text)
     spoken = str(narration or "")
     source_spans, _ = _scan_quoted_spans(source)
@@ -1220,20 +1329,58 @@ def narration_quote_style_problems(source_text, narration):
         expected_pair = ("“", "”") if expected_family == "double" else ("‘", "’")
         actual_pair = (spoken[start - 1], spoken[end])
         if actual_pair != expected_pair:
-            excerpt = " ".join(quoted_text.split())
-            if len(excerpt) > 90:
-                excerpt = excerpt[:87] + "..."
-            expected_label = (
-                "curly double quotation marks “…”"
-                if expected_family == "double"
-                else "curly single quotation marks ‘…’"
-            )
-            problems.append(
-                f'Quotation formatting for "{excerpt}" does not match the source. '
-                f"Use {expected_label}, preserving the source's double-versus-single "
-                "quotation level. Do not change any quoted words."
-            )
+            unambiguous = len({family for length, family in candidates
+                               if length == candidates[0][0]}) == 1
+            problems.append((start, end, expected_pair, quoted_text, unambiguous))
     return problems
+
+
+def narration_quote_style_problems(source_text, narration):
+    """Require source-matching curly quotation delimiters and nesting."""
+    problems = []
+    for start, end, expected_pair, quoted_text, _unambiguous in _narration_quote_style_mismatches(source_text, narration):
+        excerpt = " ".join(quoted_text.split())
+        if len(excerpt) > 90:
+            excerpt = excerpt[:87] + "..."
+        expected_label = (
+            "curly double quotation marks “…”"
+            if expected_pair == ("“", "”")
+            else "curly single quotation marks ‘…’"
+        )
+        problems.append(
+            f'Quotation formatting for "{excerpt}" does not match the source. '
+            f"Use {expected_label}, preserving the source's double-versus-single "
+            "quotation level. Do not change any quoted words."
+        )
+    return problems
+
+
+
+def repair_source_quote_delimiters(source_text, narration):
+    """Repair only balanced, complete, source-exact quotations' delimiters.
+
+    Never infer a missing mark, join fragments, or change quoted words. If
+    changing the marks would alter span boundaries/nesting, keep the original
+    so the strict verifier can reject it. Ambiguous source families are not
+    guessed.
+    """
+    original = str(narration or "")
+    if narration_quote_problems(source_text, original):
+        return original
+    mismatches = _narration_quote_style_mismatches(source_text, original)
+    if not mismatches or any(not item[4] for item in mismatches):
+        return original
+    chars = list(original)
+    for start, end, pair, _quoted, _unambiguous in mismatches:
+        chars[start - 1], chars[end] = pair
+    repaired = "".join(chars)
+    before, _ = _scan_quoted_spans(original)
+    after, errors = _scan_quoted_spans(repaired)
+    if errors or [(start, end) for _, start, end in before] != [(start, end) for _, start, end in after]:
+        return original
+    if narration_quote_problems(source_text, repaired) or narration_quote_style_problems(source_text, repaired):
+        return original
+    return repaired
 
 
 def narration_quote_problems(source_text, narration):
@@ -4051,10 +4198,74 @@ class ContentGenerator(
 
         return unique[:3]
 
+    def review_narration_source(self, scripture):
+        """Read the passage once, independently of all narration candidates."""
+        source = _narration_review_source(scripture.get("text", ""))
+        prompt = (
+            "Read only this selected Scripture passage. Do not write a narration. "
+            "Make a concise ordered inventory of material events, statements, and "
+            "changes of condition from the first words to the last. Identify who "
+            "speaks, acts, receives an action, or undergoes each change. Resolve "
+            "pronouns and possessives across sentences using relationships, age/life "
+            "stage, and established conditions. A person named in a quotation or "
+            "written statement is not necessarily the person who performs the next "
+            "action. For a recovery or change of condition, identify whose condition "
+            "actually changes, rather than guessing from the nearest noun. If the "
+            "selection begins within a speech, identify its speaker from the reference "
+            "and context where clear. Distinguish the person delivering the speech "
+            "from the subject of its claims. Explicitly identify the opening speaker "
+            "in the first reading, or say that the speaker is not established; "
+            "do not assign an opening speech to a person who begins speaking only "
+            "later in the selection. If it ends before the words of a speech, record "
+            "only the introduction. Use surrounding biblical context only to resolve "
+            "identities when clear; do not add earlier or later events or quotations. "
+            "When an identity is genuinely uncertain, say so and retain a neutral role. "
+            "Return JSON with source_checks, an ordered array of objects with evidence "
+            "(an exact consecutive excerpt of the selected source) and interpretation "
+            "(a brief statement of the event and its participants). Include the opening "
+            "and ending beats. Do not reproduce the whole chapter or write a story.\n\n"
+            "REFERENCE: " + scripture["reference"] + " (" + scripture["translation"] + ")\n\n"
+            "SELECTED SOURCE:\n" + source
+        )
+        retry_instruction = ""
+        while True:
+            try:
+                response = self.llm.generate(prompt + retry_instruction, response_format=NARRATION_SOURCE_SCHEMA)
+            except Exception as error:
+                raise ContentGenerationError(
+                    f"Narration source interpretation could not run: {error}"
+                ) from error
+            try:
+                verdict = self.parse_direction(response)
+            except ContentGenerationError:
+                verdict = None
+            checks = verdict.get("source_checks") if isinstance(verdict, dict) else None
+            source_flat = " " + " ".join(_normalize_words(source)) + " "
+            if isinstance(checks, list) and checks and all(
+                isinstance(item, dict)
+                and isinstance(item.get("evidence"), str) and item["evidence"].strip()
+                and _normalize_words(item["evidence"])
+                and (" " + " ".join(_normalize_words(item["evidence"])) + " ") in source_flat
+                and isinstance(item.get("interpretation"), str) and item["interpretation"].strip()
+                for item in checks
+            ):
+                notes = "\n".join(
+                    "- Source: " + " ".join(item["evidence"].split())
+                    + " | Reading: " + " ".join(item["interpretation"].split())
+                    for item in checks
+                )
+                self.log("Narration source interpretation:\n" + notes)
+                return notes
+            # Retry the source-only request without inserting invalid model text.
+            self.log("Narration source interpretation was malformed or ungrounded; reading the source again.")
+            retry_instruction = ("\n\nReturn the required JSON. For each evidence field, copy a short "
+                                 "consecutive phrase directly from SELECTED SOURCE, not a paraphrase.")
+
     def build_narration_prompt(
         self,
         scripture,
-        feedback=None
+        feedback=None,
+        source_notes="",
     ):
         """
         Builds the prompt that tells the passage.
@@ -4087,6 +4298,53 @@ class ContentGenerator(
                 []
             )
         )
+
+        opening = _opening_continued_speech(scripture.get("text"))
+        if opening:
+            _, body_source = opening
+            body_source = _narration_review_source(body_source)
+            refs = _source_quote_references(body_source)
+            spans, _ = _scan_quoted_spans(body_source)
+            outer = [(start, end) for _, start, end in spans
+                     if not any(a < start and b > end for _, a, b in spans)]
+            # A token REPLACES its quote. Showing both side by side previously
+            # encouraged the writer to copy both, yielding duplicated dialogue.
+            masked = body_source
+            for index, (start, end) in reversed(list(enumerate(outer, 1))):
+                ref = f"[QUOTE_{index}]"
+                if ref in refs:
+                    masked = masked[:start - 1] + ref + masked[end + 1:]
+            readings = [line.partition(" | Reading: ")[2]
+                        for line in _remaining_source_notes(source_notes, opening[1]).splitlines()]
+            return (
+                "Write an original, connected, reverent spoken retelling of the ordered "
+                "events below. Return JSON with one field, narration. The earlier "
+                "continued speech is assembled separately by Python; do not write an "
+                "introduction to it, repeat it, or add an earlier event. Begin with "
+                "the first event below. Use natural spoken prose, not a copy of the "
+                "source sentences. Combine related actions where natural. Preserve "
+                "all material events, people, relationships, meanings, and chronology. "
+                "Explicitly identify the person whose condition changes and distinguish "
+                "that person from the person named in a written statement. End at the "
+                "last event below; do not add the words of any subsequent speech.\n\n"
+                "REFERENCE: " + scripture["reference"] + " (" + scripture["translation"] + ")\n\n"
+                "REMAINING SOURCE EVENTS (quotation tokens replace their exact speech):\n"
+                + masked + "\n\n"
+                + ("ORDERED INTERPRETATION OF THESE EVENTS (use to resolve participants; "
+                   "the source above is authoritative):\n" + "\n".join("- " + r for r in readings)
+                   + "\n\n" if readings else "")
+                + ("Preserve the dialogue using these exact tokens: " + ", ".join(refs)
+                   + ". Use each in its source position, at most once, without enclosing "
+                   "marks. Each expands to the entire exact source quotation. Do not "
+                   "write its literal words next to the token or invent other tokens. "
+                   if refs else "Do not invent direct speech. ")
+                + "Keep written statements written, not spoken. Use curly punctuation. "
+                "Avoid repeated beats or a recap. Write your own narration between the "
+                "quotation tokens; do not simply copy the source or the interpretation.\n\n"
+                + ("CHANNEL RULES:\n" + rules + "\n\n" if rules else "")
+                + ("RETRY REQUIREMENTS:\n" + feedback + "\n\n" if feedback else "")
+                + "Return only the narration field, covering REMAINING SOURCE EVENTS in order."
+            )
 
         # The writer chooses where to quote; Python supplies the exact words.
         source_text = _normalize_source_quote_continuations(scripture.get("text")).strip()
@@ -4149,14 +4407,26 @@ class ContentGenerator(
             "doer of it - never hand the action to another character "
             "because that order of events seems tidier. Make the speaker "
             "and actor explicit whenever a pronoun could refer to more "
-            "than one person. Account for the important claims and events "
+            "than one person. Before retelling, resolve each important pronoun "
+            "and possessive in the source using the surrounding sentences and the "
+            "characters' established relationships and states. In particular, distinguish "
+            "the person performing an action or undergoing a change from the person "
+            "mentioned in the preceding dialogue, writing, or object of the action. "
+            "When an action changes someone's condition, explicitly name that person "
+            "or use an unambiguous role in your own prose. Never change the actor to "
+            "make a pronoun clearer. Account for the important claims and events "
             "from the opening of the passage through its ending; do not "
             "skip an opening statement, identity claim, or stated purpose "
             "just to begin with a later or more familiar event. If the passage "
             "begins with an unresolved pronoun, preserve that person's action and "
             "its consequence; a neutral description or reasonable contextual "
             "identification is fine. Do not invent a preceding event or transfer "
-            "the action to a different person. Preserve the "
+            "the action to a different person. If the passage begins within a speech, "
+            "preserve that continuation as speech or clearly attributed indirect narration; "
+            "use the source-supported speaker or a neutral attribution if not established. "
+            "If the passage ends with an introduction to speech whose words are outside "
+            "the selection, end with a complete sentence reporting that the person spoke "
+            "or prophesied, not a dangling 'saying,' or invented dialogue. Preserve the "
             "source's material reasons for quantities and decisions, the essential circumstances "
             "of encounters (including dreams), and distinguish a completed act "
             "from an instruction. Do not turn unspecified identities into material new claims. Quote only "
@@ -4224,6 +4494,15 @@ class ContentGenerator(
             f"code groups the words into clips afterwards. A short "
             f"ending is never padded."
         )
+
+        if source_notes:
+            prompt += (
+                "\n\nINDEPENDENT SOURCE READING (advisory; the selected passage is authoritative)\n"
+                + source_notes
+                + "\nUse this reading to resolve speakers and participants and preserve the "
+                "ordered material beats. If a reading conflicts with the source, follow "
+                "the source, not the reading. Do not narrate its labels or notes."
+            )
 
         prompt += (
             "\n\nWORKED EXAMPLES - OF STYLE, FROM OTHER PASSAGES\n"
@@ -4300,7 +4579,8 @@ class ContentGenerator(
     def build_narration_verification_prompt(
         self,
         scripture,
-        narration
+        narration,
+        source_notes="",
     ):
         """
         Builds the judge prompt that reads the finished telling against
@@ -4333,13 +4613,32 @@ class ContentGenerator(
             + scripture["translation"]
             + ")\n\n"
             "THE PASSAGE - THE AUTHORITY\n"
-            + str(scripture.get("text") or "").strip()
+            + _narration_review_source(scripture.get("text", ""))
             + "\n\n"
-            "THE NARRATION IN QUESTION\n"
+            + ("INDEPENDENT SOURCE READING (prepared before any candidate; advisory only)\n"
+               + source_notes + "\nResolve each source participant against the passage. "
+               "Do not accept a reading that conflicts with it.\n\n" if source_notes else "")
+            + "THE NARRATION IN QUESTION\n"
             + str(narration or "").strip()
             + "\n\n"
             "JUDGE IT ON THESE POINTS ONLY\n"
-            "- Agents: preserve who is responsible for each action, who receives it, "
+            + ("- Opening speech: the passage starts in a continued quotation. Identify "
+               "its speaker separately from the subject of the claims. It precedes the "
+               "remaining events; do not assign it to someone who starts speaking later. "
+               "Check the actual introductory attribution in the narration.\n"
+               if _opening_continued_speech(scripture.get("text", "")) else "")
+            + "- Agents: independently resolve the actual participant of each material "
+            "action, statement and change of state in the SOURCE before reading its "
+            "counterpart in the narration. Follow pronouns and possessives across sentences "
+            "using relationships, earlier conditions, life stage, and the sequence of events; the "
+            "nearest mentioned person is not necessarily the subject. Check whose condition "
+            "actually changes and distinguish a person named in speech or writing from "
+            "the person who performs the next action. Then identify the "
+            "participant the NARRATION literally assigns that same event to. Do not silently "
+            "correct an explicit wrong actor to match your knowledge of the source. "
+            "Record these comparisons in actor_checks, including each material change "
+            "of condition and any shift between characters. Preserve who is responsible "
+            "for each action, who receives it, "
             "and the relationships between them. Reject a material change of agency, "
             "not a plausible description of how an established action is carried out. "
             "If an opening pronoun has no explicit antecedent in this passage, "
@@ -4391,8 +4690,22 @@ class ContentGenerator(
             "and never speak a chapter, verse, or reference. Reject invented identities or "
             "titles that materially misrepresent a character.\n\n"
             "RETURN\n"
-            "Return exactly ONE object with two fields, and nothing "
+            "Return exactly ONE object with three fields, and nothing "
             "else:\n"
+            "- \"actor_checks\": a nonempty ordered array of objects, each with event "
+            "(a short description of the material action, saying, or change of state), "
+            "source_actor (the resolved source participant), and narration_actor (the "
+            "participant actually assigned by the narration), and same_identity (boolean). "
+            "Set same_identity=true when the two labels refer to the same actual person "
+            "or group, even when the names, titles, roles, or pronouns differ. Set it false "
+            "for a different actual participant, a missing material participant, or a "
+            "materially ambiguous narration. A genuinely unspecified source identity may "
+            "be retained as a neutral role; do not invent or demand a name. Include all "
+            "material actions and changes of state, not only speakers or the final event. "
+            "For passages of claims without actions, compare the subjects of the claims. "
+            "The program enforces every same_identity verdict independently of accurate. "
+            "Do not skip a mismatch or silently substitute the expected actor for the "
+            "actor actually written in the narration.\n"
             "- \"accurate\": true only if the narration passes every "
             "point above; otherwise false.\n"
             "- \"issues\": when accurate is false, a short list of the "
@@ -4422,7 +4735,7 @@ class ContentGenerator(
             "back almost word for word, and whether the telling progresses without "
             "substantial redundant recaps or closing commentary.\n\n"
             "SOURCE PASSAGE\n"
-            + str(scripture.get("text") or "").strip()
+            + _narration_review_source(scripture.get("text", ""))
             + "\n\nNARRATION TO REVIEW\n"
             + str(narration or "").strip()
             + "\n\n"
@@ -4574,7 +4887,33 @@ class ContentGenerator(
         scripture,
         narration
     ):
-        """Check that the retelling preserves every material part of the source."""
+        """Check every material source beat, using exact comparison for a locked opening."""
+        source = _narration_review_source(scripture.get("text", ""))
+        candidate = str(narration or "").strip()
+        opening = _opening_continued_speech(scripture.get("text", ""))
+        scope_note = ""
+        if opening:
+            # Verify the source-backed opening independently of the model's
+            # opinion, then compare only the corresponding remaining passages.
+            # Full attribution, chronology and storytelling are still reviewed
+            # against the complete assembled narration in the other checks.
+            expected = repair_quote_spacing_and_terminal_punctuation(
+                " ".join(normalize_typographic_punctuation(opening[0]).split())
+            )
+            spans, errors = _scan_quoted_spans(candidate)
+            if errors or not spans:
+                return False, "Opening speech is missing or has invalid quotation boundaries."
+            _, start, end = spans[0]
+            if candidate[start - 1:end + 1] != expected:
+                return False, "Opening speech must be the exact first source quotation."
+            source = _narration_review_source(opening[1])
+            candidate = candidate[end + 1:].strip()
+            if not candidate:
+                return False, "The narration omits the remaining source after the opening speech."
+            scope_note = ("The initial continued quotation has already been matched exactly. "
+                          "Review only the remaining source and corresponding narration below; "
+                          "do not require earlier or later material. The final reporting sentence is a "
+                          "complete source event; the subsequent speech is outside this selection.\n\n")
         channel = self.channel_config.get("channel", {})
         name = str(channel.get("name", "Hear His Voice"))
         prompt = (
@@ -4582,10 +4921,11 @@ class ContentGenerator(
             + name
             + "\". Compare the narration with the entire source passage. "
             "Your only task is to find material omissions.\n\n"
-            "SOURCE PASSAGE - READ FROM FIRST WORD TO LAST\n"
-            + str(scripture.get("text") or "").strip()
+            + scope_note
+            + "SOURCE PASSAGE - READ FROM FIRST WORD TO LAST\n"
+            + source
             + "\n\nNARRATION\n"
-            + str(narration or "").strip()
+            + candidate
             + "\n\n"
             "Make an internal ordered inventory of the passage's essential "
             "events, statements, testimony, identities, relationships, and "
@@ -4612,7 +4952,14 @@ class ContentGenerator(
             "relationship, or causal/purpose detail that materially contributes "
             "to the passage. Judge completeness by the story and meaning as a whole, "
             "not by whether every individual detail or preferred wording appears. "
-            "Do not confuse paraphrase with omission.\n\n"
+            "Do not confuse paraphrase with omission. Check actual words and order before "
+            "claiming a quotation is missing or misplaced. A speech at the very beginning "
+            "belongs there, not to a speech introduced at the end. Do not call an exact "
+            "opening quotation absent when it appears before the following event. "
+            "Distinguish a written statement from spoken dialogue. If the source ends with "
+            "a report that someone spoke or prophesied, require that event, not any "
+            "words absent from the supplied selection. An event already present in "
+            "the narration is not an omission.\n\n"
             "RETURN exactly one JSON object with: accurate (boolean) and "
             "issues (string). Set accurate=true only when all material parts "
             "are represented in the correct order. When false, list the exact "
@@ -4647,7 +4994,8 @@ class ContentGenerator(
     def verify_narration(
         self,
         scripture,
-        narration
+        narration,
+        source_notes="",
     ):
         """
         Returns (accurate, issues) for one narration against the
@@ -4673,18 +5021,39 @@ class ContentGenerator(
             narration
         )
         if not complete:
+            if _opening_continued_speech(scripture.get("text", "")):
+                self.log("Rejected assembled narration (coverage): " + narration)
             return False, coverage_issues
 
+        # The leading speech is supplied verbatim with a neutral attribution.
+        # Verify that exact prefix, rather than asking the model to invent the
+        # speaker (whose identity is outside a clipped selection). All semantic
+        # checks still apply to the remaining source; the style review sees the
+        # full assembled episode.
+        opening = _opening_continued_speech(scripture.get("text", ""))
+        accuracy_scripture = scripture
+        accuracy_narration = narration
+        accuracy_notes = source_notes
+        if opening:
+            prefix = "The words continued: " + repair_quote_spacing_and_terminal_punctuation(
+                " ".join(normalize_typographic_punctuation(opening[0]).split())
+            )
+            if not narration.startswith(prefix + " "):
+                return False, "The exact continued opening speech and neutral attribution must precede the remaining story."
+            accuracy_scripture = dict(scripture, text=opening[1])
+            accuracy_narration = narration[len(prefix):].strip()
+            accuracy_notes = _remaining_source_notes(source_notes, opening[1])
         prompt = self.build_narration_verification_prompt(
-            scripture,
-            narration
+            accuracy_scripture,
+            accuracy_narration,
+            source_notes=accuracy_notes,
         )
 
         try:
 
             response = self.llm.generate(
                 prompt,
-                response_format=NARRATION_VERIFICATION_SCHEMA
+                response_format=NARRATION_ACCURACY_SCHEMA
             )
 
         except Exception as error:
@@ -4709,6 +5078,36 @@ class ContentGenerator(
                 False,
                 "The accuracy check returned no parseable verdict."
             )
+
+        actor_checks = verdict.get("actor_checks")
+        if not isinstance(actor_checks, list) or not actor_checks:
+            return False, "The accuracy check did not return material action attributions."
+        mismatches = []
+        for item in actor_checks:
+            if not isinstance(item, dict) or any(
+                not isinstance(item.get(key), str) or not item[key].strip()
+                for key in ("event", "source_actor", "narration_actor")
+            ) or not isinstance(item.get("same_identity"), bool):
+                return False, "The accuracy check returned an incomplete action attribution."
+            source_actor = " ".join(item["source_actor"].split())
+            narration_actor = " ".join(item["narration_actor"].split())
+            event = " ".join(item["event"].split())
+            if not item["same_identity"] or narration_actor.casefold() in ("missing", "ambiguous"):
+                mismatches.append(
+                    f"Action attribution: {event}. Source participant: {source_actor}; "
+                    f"narration participant: {narration_actor}. Preserve the source participant "
+                    "and make that identity clear in the narration."
+                )
+        self.log(
+            "Narration action attribution review: "
+            + "; ".join(
+                f"{item['event']}: {item['source_actor']} -> {item['narration_actor']} "
+                f"(same_identity={item['same_identity']})"
+                for item in actor_checks
+            )
+        )
+        if mismatches:
+            return False, "\n".join(mismatches)
 
         if verdict.get("accurate") is not True:
             issues = str(
@@ -4839,16 +5238,38 @@ class ContentGenerator(
         )
 
         self.log("Writing the narration...")
-        # Keep the latest actionable feedback for each failure category across
-        # retries. A new attempt can fix one category while regressing another;
-        # replacing the previous feedback with only the latest rejection caused
-        # the quote/storytelling failures to alternate without converging.
+        # Keep independent requirements across retries, but never inject rejected
+        # quotations or a reviewer's possibly mistaken source interpretation into
+        # the writer. The original diagnostics remain in the logs. The independent
+        # source reading supplies passage-specific guidance without candidate bias.
+        source_notes = self.review_narration_source(scripture) if verify else ""
+        opening = _opening_continued_speech(scripture.get("text", ""))
+        quote_references = _source_quote_references(opening[1] if opening else scripture.get("text", ""))
+        response_schema = NARRATION_SCHEMA
+        if opening:
+            self.log("Narration uses exact continued opening speech with neutral attribution; writing remaining story only.")
         feedback_by_category = {}
+        retry_requirements = {
+            "Response format": "Return a complete JSON object with one nonempty narration field.",
+            "Quotation references": ("Use only the inline source tokens, once each at their actual source position. Do not type their literal words or duplicate them." if opening else "Use only source quotation references shown in the prompt, without enclosing marks. If uncertain, copy complete source sentences exactly instead of inventing references."),
+            "Quotation completeness": "Use complete source quotations or complete selected sentences; never split a sentence into quoted fragments.",
+            "Quotation typography": "Use the listed source references for full quotations and preserve the source's curly single/double quotation levels.",
+            "Quotation exactness": "Use the listed source references instead of retyping full sayings. Quote only complete exact sentences from this selection; never import dialogue from earlier or later verses.",
+            "Speaker attribution": "Resolve the speaker and participant from the source before retelling. Clarify any material ambiguity in your own prose.",
+            "Deterministic narration fidelity": "Check balanced quotation delimiters, exact source wording, and a complete narration of this selection only.",
+            "Narration ending": "End with the last source beat; if its complete final quotation is used, end with that quote. Do not add commentary or finish a speech whose words are outside the selection.",
+            "Narration redundancy": "Do not restate an event or teaching already fully conveyed; preserve distinct source beats and meaningful source repetition. Use each source quotation once at its actual position.",
+            "Storytelling originality": "Retell unquoted prose in natural original wording; preserve direct quotations and all material meaning.",
+            "Natural delivery": "Use connected, natural spoken prose without changing, omitting, or repeating material content.",
+            "Storytelling verification": "Check originality, natural delivery, and absence of substantial redundancy independently.",
+            "Action attribution": "Re-read the source and independent reading. Identify who actually acts, speaks, receives an action, or changes condition. Distinguish the subject of an action from someone named in the preceding speech or writing.",
+            "Content completeness": ("Cover every distinct material beat in REMAINING SOURCE, in order. The opening quotation is supplied automatically; do not repeat it. Preserve the final event and do not invent the following speech."
+                                     if opening else "Check every distinct material beat in the source reading against the selection, including the opening and final event, material relationships and causes. Do not import the missing words of a speech beyond the selection."),
+            "Biblical accuracy": "Compare the whole narration against the selected source, checking identities, actions, conditions, dialogue, and sequence. Do not import other passages or obey an interpretation that conflicts with the source.",
+        }
 
-        def remember_feedback(category, message):
-            cleaned = str(message or "").strip()
-            if cleaned:
-                feedback_by_category[category] = cleaned
+        def remember_feedback(category, _message):
+            feedback_by_category[category] = retry_requirements[category]
 
         def render_feedback():
             if not feedback_by_category and not episode_feedback:
@@ -4864,9 +5285,9 @@ class ContentGenerator(
                 sections.append(f"{category}:\n- {message}")
             if episode_feedback:
                 sections.append(
-                    "Confirmed issue(s) from the previous complete episode "
-                    "(apply only where they genuinely affect the narration):\n"
-                    + str(episode_feedback).strip()
+                    "A previous complete-episode review rejected the narration. "
+                    "Recheck all material source events, participant identities, "
+                    "quotations, and chronology against the selection and source reading."
                 )
             return "\n\n".join(sections)
 
@@ -4876,13 +5297,14 @@ class ContentGenerator(
             attempt += 1
             prompt = self.build_narration_prompt(
                 scripture,
-                feedback=render_feedback()
+                feedback=render_feedback(),
+                source_notes=source_notes,
             )
 
             try:
                 response = self.llm.generate(
                     prompt,
-                    response_format=NARRATION_SCHEMA
+                    response_format=response_schema
                 )
             except Exception as error:
                 raise ContentGenerationError(
@@ -4906,7 +5328,6 @@ class ContentGenerator(
                 scripture.get("text", ""),
                 narration,
             )
-            quote_references = _source_quote_references(scripture.get("text", ""))
             # Reject unknown references instead of ever sending them to TTS.
             reference_pattern = r"\[QUOTE_[^\]\n]*\]"
             unknown = [reference for reference in re.findall(reference_pattern, narration)
@@ -4922,12 +5343,53 @@ class ContentGenerator(
                 remember_feedback("Quotation references", issue)
                 self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
                 continue
+            if opening:
+                # Compose from authoritative text BEFORE running any verification.
+                # The writer cannot omit or move the opening speech to the ending.
+                opening_quote = opening[0]
+                opening_words = " ".join(_normalize_words(opening_quote))
+                body_words = " " + " ".join(_normalize_words(narration)) + " "
+                tail_words = " " + " ".join(_normalize_words(opening[1])) + " "
+                if (" " + opening_words + " ") in body_words and (" " + opening_words + " ") not in tail_words:
+                    issue = "Opening speech is already supplied by Python; do not repeat it in the remaining narration."
+                    remember_feedback("Narration redundancy", issue)
+                    self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
+                    continue
+                # Reject a copied body or duplicated quote before wasting a
+                # coverage call. A quotation legitimately repeated in the source
+                # is not an error. No narration is silently repaired or accepted.
+                source_spans, _ = _scan_quoted_spans(_normalize_source_quote_continuations(opening[1]))
+                draft_spans, _ = _scan_quoted_spans(normalize_typographic_punctuation(narration))
+                source_quotes = [tuple(_normalize_words(q)) for q, _, _ in source_spans]
+                draft_quotes = [tuple(_normalize_words(q)) for q, _, _ in draft_spans]
+                if any(q and draft_quotes.count(q) > source_quotes.count(q) > 0 for q in draft_quotes):
+                    issue = "A source quotation is repeated more often than in the selected passage. Retell around each quote once."
+                    remember_feedback("Narration redundancy", issue)
+                    self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
+                    continue
+                if _normalize_words(narration) in (_normalize_words(opening[1]),
+                                                   _normalize_words(_narration_review_source(opening[1]))):
+                    issue = "The remaining story copies the source verbatim. Write original spoken prose outside quotations."
+                    remember_feedback("Storytelling originality", issue)
+                    self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
+                    continue
+                narration = "The words continued: " + opening_quote + " " + narration
             narration = normalize_typographic_punctuation(narration)
             narration = _normalize_source_quote_continuations(
                 scripture.get("text", ""), narration
             )
             narration = " ".join(narration.split())
             narration = repair_quote_spacing_and_terminal_punctuation(narration)
+            repaired_delimiters = repair_source_quote_delimiters(scripture.get("text", ""), narration)
+            if repaired_delimiters != narration:
+                self.log("Restored source-matching quotation delimiters without changing quoted words.")
+                narration = repaired_delimiters
+
+            if opening and re.search(r"\bsaying\s*[,;:]\s*$", narration, re.IGNORECASE):
+                issue = "End with a complete sentence reporting the final event, not a dangling speech introduction."
+                remember_feedback("Narration ending", issue)
+                self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
+                continue
 
             deterministic_issues = (
                 narration_quote_problems(
@@ -4966,7 +5428,8 @@ class ContentGenerator(
 
             accurate, issues = self.verify_narration(
                 scripture,
-                narration
+                narration,
+                source_notes=source_notes,
             )
 
             if accurate:
@@ -4988,6 +5451,8 @@ class ContentGenerator(
                         remember_feedback(category, message)
                     else:
                         remember_feedback("Storytelling verification", detail)
+            elif str(issues).startswith("Action attribution:"):
+                remember_feedback("Action attribution", issues)
             elif any(
                 marker in str(issues).lower()
                 for marker in ("omits", "omitted", "missing", "incomplete", "coverage")
