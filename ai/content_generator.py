@@ -1038,6 +1038,29 @@ def _source_quote_references(source_text):
     }
 
 
+def _masked_source_quote_retry(source_text):
+    """Mask all complete outer source quotes for a reference-only retry.
+
+    Return None when source boundaries are ambiguous or a quote cannot use the
+    existing reference mechanism (e.g. an editorial gloss). Never guess a quote
+    boundary or silently omit unmapped source speech.
+    """
+    source = _normalize_source_quote_continuations(source_text).strip()
+    spans, problems = _scan_quoted_spans(source)
+    refs = _source_quote_references(source)
+    outer = [(start, end) for _, start, end in spans
+             if not any(a < start and b > end for _, a, b in spans)]
+    if problems or not refs or len(refs) != len(outer):
+        return None
+    masked = source
+    for index, (start, end) in reversed(list(enumerate(outer, 1))):
+        ref = f"[QUOTE_{index}]"
+        if refs.get(ref) != source[start - 1:end + 1]:
+            return None
+        masked = masked[:start - 1] + ref + masked[end + 1:]
+    return masked, refs
+
+
 def _opening_continued_speech(source_text):
     """Return the exact leading speech and remaining source for a clipped opening.
 
@@ -2197,8 +2220,12 @@ class ContentGenerator(
             "If the chunk explicitly includes a retrospective or a return to an earlier "
             "time, choose one of its actual beats without merging their timelines. "
             "For a dependent fragment, show the governing event or state. "
-            "Show speech or a relevant reaction rather than enacting its hypothetical "
-            "content. Preserve the stated means of an action and distinguish dreams "
+            "For continuous dialogue, show the current speaker, a relevant listener "
+            "reaction, or a clearly illustrative detail of an object or image mentioned "
+            "in the current saying. Such a cutaway illustrates the idea; do not present "
+            "a hypothetical or historical example as an event happening to the speakers. "
+            "Once the narration moves from an action to a question or answer about it, "
+            "do not keep replaying the earlier action. Preserve the stated means of an action and distinguish dreams "
             "from waking events, spoken messages from written ones, and commands "
             "from completed outcomes. A faithful symbolic or contextual shot is fine "
             "when it connects to the chosen moment. One meaningful beat is sufficient; "
@@ -2212,7 +2239,11 @@ class ContentGenerator(
             "setting that does not contradict the source. Preserve the setting and "
             "participants during continuous dialogue; vary the framing, angle, distance "
             "or focal subject instead of relocating the event. The preceding clip is a "
-            "no-repeat composition reference, not factual authority. Lighting or minor "
+            "no-repeat composition reference, not factual authority. For consecutive "
+            "speech clips, select a visibly different focal subject or composition, "
+            "such as an isolated listener reaction, a reverse shot, or a close detail "
+            "of a source-mentioned object as an illustrative cutaway. Do not keep "
+            "the same group tableau and merely rename the angle. Lighting or minor "
             "background changes alone do not provide meaningful variety.\n\n"
             "3. WRITE THE STANDALONE VIDEO PROMPT\n"
             "Turn that plan into one concise, realistic continuous shot. Begin exactly "
@@ -2316,8 +2347,11 @@ class ContentGenerator(
             "1. RESOLVE THE ELIGIBLE STORY MOMENT FROM THE SOURCE\n"
             "Read the full source and narration to resolve the assigned chunk, including "
             "incomplete sentences, quotations and speaker changes. Identify its meaningful "
-            "beats and the governing context for a dependent fragment. For the beat being "
-            "evaluated, establish the actual participants, speaker and recipient, location, "
+            "beats and the governing context for a dependent fragment. Evaluate the "
+            "eligible beat the proposed prompt actually depicts, not a preferred beat "
+            "chosen in advance. An earlier action discussed in the current dialogue "
+            "is not a required action now. For the beat being evaluated, establish the "
+            "actual participants, speaker and recipient, location, "
             "event stage, condition and means of action. Carry these forward through "
             "uninterrupted dialogue or action. Distinguish what happens from what is merely "
             "mentioned, commanded, predicted, recalled, or explained by the narrator. A "
@@ -2342,8 +2376,11 @@ class ContentGenerator(
             "the same subject or setting when the conversation or event continues.\n\n"
             "3. APPLY THE PRACTICAL ACCEPTANCE STANDARD\n"
             "Accept one faithful, meaningful beat: a physical action, speech, relevant "
-            "reaction, contextual state or genuinely connected symbolic image. Do not "
-            "require the entire chunk, all participants, exact dialogue, every prop, "
+            "reaction, contextual state or genuinely connected symbolic image. A "
+            "listener-only reaction or a source-mentioned object shown as an illustrative "
+            "cutaway may be sufficient for speech, even when the speaker is off-screen. "
+            "Do not require the earlier physical action during a subsequent question or "
+            "answer about it. Do not require the entire chunk, all participants, exact dialogue, every prop, "
             "every appearance detail or a particular artistic composition. If the source "
             "describes staying or remaining somewhere, showing the people in that place "
             "is enough; do not require visual proof of time passing. If a chosen action "
@@ -2685,8 +2722,9 @@ class ContentGenerator(
         scripture,
         segments,
         visuals,
+        pair_approvals=None,
     ):
-        """Independently audit every adjacent pair, retrying incomplete reviewer replies."""
+        """Audit new or changed adjacent pairs; retain exact, previously approved pairs."""
         if len(segments) != len(visuals):
             raise ContentGenerationError(
                 "Visual pair review requires exactly one visual per narration segment."
@@ -2696,12 +2734,40 @@ class ContentGenerator(
         if not total_pairs:
             return []
 
-        # Keep each structured response small, even for long episodes.
-        # Adjacent pairs at batch boundaries are included exactly once.
+        # A pair audit depends on the source and the two narration/prompt texts,
+        # not on other visuals. Retain only validated passing pairs during this
+        # episode attempt. Changing either member invalidates both adjacent checks.
+        if pair_approvals is None:
+            pair_approvals = {}
+        source_key = (scripture["reference"], scripture["translation"],
+                      str(scripture.get("text") or "").strip())
+        queries = [
+            str(visual.get("search_query") or "").strip()
+            if isinstance(visual, dict) else str(visual or "").strip()
+            for visual in visuals
+        ]
+        pair_keys = [
+            (source_key, segments[i], segments[i + 1], queries[i], queries[i + 1])
+            for i in range(total_pairs)
+        ]
+        pending = [i for i, key in enumerate(pair_keys)
+                   if pair_approvals.get(i) != key]
+        reused = total_pairs - len(pending)
+        if reused:
+            self.log(f"Retaining {reused} unchanged approved adjacent visual pair(s).")
+
+        # Group only consecutive pending pairs, retaining the original indices
+        # and existing maximum batch size/schema validation.
         findings = {}
         pairs_per_batch = 3
-        for pair_start in range(0, total_pairs, pairs_per_batch):
-            pair_stop = min(pair_start + pairs_per_batch, total_pairs)
+        batches = []
+        for index in pending:
+            if (batches and index == batches[-1][1]
+                    and index - batches[-1][0] < pairs_per_batch):
+                batches[-1] = (batches[-1][0], index + 1)
+            else:
+                batches.append((index, index + 1))
+        for pair_start, pair_stop in batches:
             expected_set = {(i + 1, i + 2) for i in range(pair_start, pair_stop)}
             expected_pairs = len(expected_set)
             self.log(
@@ -2920,6 +2986,14 @@ class ContentGenerator(
                             f"Adjacent visual-pair review did not cover required pairs {sorted(expected_set)} exactly once."
                         )
 
+                    # Cache only after the entire response has been validated.
+                    # A failed pair is never retained as an approval.
+                    for left_index, right_index in expected_set:
+                        index = left_index - 1
+                        if right_index in findings_by_segment:
+                            pair_approvals.pop(index, None)
+                        else:
+                            pair_approvals[index] = pair_keys[index]
                     findings.update(findings_by_segment)
                     break
 
@@ -2941,6 +3015,7 @@ class ContentGenerator(
         scripture,
         segments,
         visuals,
+        pair_approvals=None,
     ):
         """Audit every segment in small batches, preserving full episode context."""
         if len(segments) != len(visuals):
@@ -3145,8 +3220,11 @@ class ContentGenerator(
                     "without a rejected segment; relying on detailed assessments."
                 )
 
-        # Keep the existing independent adjacent-pair checks unchanged.
-        for item in self.verify_visual_pairs(scripture, segments, visuals):
+        # Preserve the independent pair check; unchanged passing pairs do not
+        # need another stochastic judgment when unrelated segments are replaced.
+        for item in self.verify_visual_pairs(
+            scripture, segments, visuals, pair_approvals=pair_approvals
+        ):
             add_finding(item["segment_index"], item["issue"], item.get("suggested_focus", ""))
 
         findings = [
@@ -4052,6 +4130,7 @@ class ContentGenerator(
         scripture,
         feedback=None,
         source_notes="",
+        reference_only=False,
     ):
         """
         Builds the prompt that tells the passage.
@@ -4131,6 +4210,45 @@ class ContentGenerator(
                 + ("RETRY REQUIREMENTS:\n" + feedback + "\n\n" if feedback else "")
                 + "Return only the narration field, covering REMAINING SOURCE EVENTS in order."
             )
+
+        if reference_only:
+            masked_retry = _masked_source_quote_retry(scripture.get("text"))
+            if masked_retry:
+                masked, refs = masked_retry
+                # Keep the independent interpretation, not its verbatim source
+                # evidence. The inline tokens are the only dialogue output.
+                readings = [line.partition(" | Reading: ")[2]
+                            for line in source_notes.splitlines()
+                            if " | Reading: " in line]
+                return (
+                    "Write an original, natural, reverent spoken retelling of the "
+                    "selected Scripture in JSON with one narration field. This retry "
+                    "uses exact quotation references instead of transcription. Python "
+                    "will insert the full source speech, including its quotation marks. "
+                    "Do not type any direct quotation or put marks around a token. "
+                    "Use each listed token exactly once in its source position, in order. "
+                    "Do not repeat or paraphrase the teachings already carried by the tokens. "
+                    "Write your own connected spoken prose between tokens, explicitly "
+                    "identifying speakers, actors, and their relationships. Keep every "
+                    "material event, condition, and meaning in order, without adding "
+                    "unrelated events. End at the final source beat, without recap or "
+                    "commentary. Do not invent words outside the selected passage. "
+                    "Use curly punctuation in your own prose.\n\n"
+                    "REFERENCE: " + scripture["reference"] + " (" + scripture["translation"] + ")\n\n"
+                    "AUTHORITATIVE SOURCE WITH INLINE SPEECH TOKENS:\n" + masked + "\n\n"
+                    + ("ORDERED SOURCE INTERPRETATION (advisory; use for meaning and attribution, "
+                       "not as dialogue to copy):\n" + "\n".join("- " + r for r in readings)
+                       + "\n\n" if readings else "")
+                    + ("CHANNEL RULES:\n" + rules + "\n\n" if rules else "")
+                    + ("RETRY REQUIREMENTS (for the expanded narration):\n" + feedback + "\n\n"
+                       if feedback else "")
+                    + "FINAL OUTPUT CONTRACT: Return only JSON with narration. Include these "
+                    "tokens exactly once and in this order: " + ", ".join(refs) + ". "
+                    "Never type quoted speech manually, even if a channel rule or earlier "
+                    "retry instruction asks for exact wording; Python supplies that wording. "
+                    "No quotation marks around tokens, no invented references, and no "
+                    "separate restatement of token content."
+                )
 
         # The writer chooses where to quote; Python supplies the exact words.
         source_text = _normalize_source_quote_continuations(scripture.get("text")).strip()
@@ -5078,13 +5196,29 @@ class ContentGenerator(
             return "\n\n".join(sections)
 
         attempt = 0
+        # Keep the proven first-attempt path. Only change the writing strategy
+        # after a quotation-related failure, and only with complete source refs.
+        masked_retry = None if opening else _masked_source_quote_retry(scripture.get("text", ""))
+        reference_only = False
+        reported_unavailable = False
 
         while True:
             attempt += 1
+            if not opening and not reference_only and any(
+                category.startswith("Quotation ") or category == "Deterministic narration fidelity"
+                for category in feedback_by_category
+            ):
+                if masked_retry:
+                    reference_only = True
+                    self.log("Quotation retry: using inline source references only; Python inserts exact speech.")
+                elif not reported_unavailable:
+                    reported_unavailable = True
+                    self.log("Quotation retry: complete source reference map unavailable; retaining normal quotation checks.")
             prompt = self.build_narration_prompt(
                 scripture,
                 feedback=render_feedback(),
                 source_notes=source_notes,
+                reference_only=reference_only,
             )
 
             try:
@@ -5123,6 +5257,20 @@ class ContentGenerator(
                 remember_feedback("Quotation references", issue + ". Use only the listed references.")
                 self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
                 continue
+            if reference_only:
+                used_refs = re.findall(reference_pattern, narration)
+                # Check the draft BEFORE expanding the tokens. A reference-only
+                # retry must not reintroduce manually typed dialogue, omit a
+                # speech, duplicate a token, or move it to another story beat.
+                literal_spans, literal_errors = _scan_quoted_spans(
+                    normalize_typographic_punctuation(narration)
+                )
+                if used_refs != list(quote_references) or literal_spans or literal_errors:
+                    issue = ("Reference-only narration must use every listed token exactly once "
+                             "in source order, without manually typed quotations or enclosing marks.")
+                    remember_feedback("Quotation references", issue)
+                    self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
+                    continue
             narration = re.sub(reference_pattern, lambda match: quote_references[match.group(0)], narration)
             if re.search(r"\bQUOTE_", narration, re.IGNORECASE):
                 issue = "Malformed quotation reference; use the listed [QUOTE_n] syntax."
@@ -5422,7 +5570,11 @@ class ContentGenerator(
             "event as a neighboring clip, keep the source-established place, "
             "participants and correct stage of the event, not an error in a "
             "neighboring prompt. Use a different camera angle, shot distance, viewpoint, or focal "
-            "subject. Do not rely on lighting or adjective changes, and do not "
+            "subject. If the previous shot and the rejected shot both show a group "
+            "conversation, choose a clearly different visible focal arrangement, "
+            "such as one listener in close-up or a relevant illustrative object detail. "
+            "For a question or answer, do not replay an earlier action merely because "
+            "it is discussed. Do not rely on lighting or adjective changes, and do not "
             "invent a new action. Prefer a natural alternate composition over "
             "repeating the preceding shot."
         )
@@ -5801,6 +5953,7 @@ class ContentGenerator(
 
             if verify_visuals and visuals:
                 review_round = 0
+                pair_approvals = {}
                 while True:
                     review_round += 1
                     self.log(
@@ -5810,6 +5963,7 @@ class ContentGenerator(
                         scripture,
                         current_segments,
                         visuals,
+                        pair_approvals=pair_approvals,
                     )
 
                     if sequence_passes:
