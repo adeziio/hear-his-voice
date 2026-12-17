@@ -963,16 +963,30 @@ def _normalize_source_quote_continuations(source_text, narration=None):
     and changed words remain subject to the existing strict checks.
     """
     source = str(source_text or "")
-    # A selected passage can begin inside an earlier speech and retain its
-    # closing double mark. Restore the opening delimiter on the source working
-    # copy only, when the first double mark is a closer and adding one opener
-    # makes the entire source balanced. Do not repair unmatched narration marks.
+    # A selected passage may end inside a speech, after a complete sentence.
+    # Recover only one outstanding outer double quote, with no other scanner
+    # errors. This is a display boundary, not permission to add later words.
+    # Keep the strict narration scanner unchanged.
+    def close_selected_speech(text):
+        _, errors = _scan_quoted_spans(text, [])
+        if (len(errors) == 1
+                and errors[0].startswith("Unclosed quotation mark '“' at character ")
+                and re.search(r"[.!?][’')]*\s*$", text)):
+            candidate = text.rstrip() + "”" + text[len(text.rstrip()):]
+            if not _scan_quoted_spans(candidate, [])[1]:
+                return candidate
+        return text
+
+    # A selected passage can also begin inside an earlier speech. Recover its
+    # opening delimiter only if the resulting source is balanced (possibly
+    # after closing a clipped ending and recognizing paragraph continuations).
     first_double = re.search(r'[“”"]', source)
     if first_double and first_double.group() == "”" and source[:first_double.start()].strip():
         leading = len(source) - len(source.lstrip())
-        candidate = source[:leading] + "“" + source[leading:]
-        if not _scan_quoted_spans(candidate)[1]:
+        candidate = close_selected_speech(source[:leading] + "“" + source[leading:])
+        if not _scan_quoted_spans(candidate, [])[1]:
             source = candidate
+    source = close_selected_speech(source)
     value = source if narration is None else str(narration or "")
     if not _scan_quoted_spans(source)[1]:
         return value
@@ -1098,6 +1112,35 @@ def _narration_review_source(source_text):
         r"\b(spoke|answered|replied|prophesied|declared|exclaimed|cried(?: out)?)\s*,\s*saying\s*[,;:]\s*$",
         r"\1.", source, flags=re.IGNORECASE,
     )
+
+
+def _storytelling_prose_comparison(source_text, narration):
+    """Isolate narrator prose without changing either original text.
+
+    Use the existing strict span scanner, masking complete outer spans (and
+    their nested quotations) on each side independently. Source boundary
+    normalization is already used by the narration reviewers. Never guess
+    boundaries in an unbalanced candidate.
+    """
+    source = _narration_review_source(source_text)
+    candidate = str(narration or "").strip()
+
+    def mask(text):
+        spans, problems = _scan_quoted_spans(text)
+        if problems:
+            return None, False
+        outer = [(start, end) for _, start, end in spans
+                 if not any(a < start and b > end for _, a, b in spans)]
+        for start, end in reversed(outer):
+            text = text[:start - 1] + " [DIRECT SPEECH] " + text[end + 1:]
+        return " ".join(text.split()), bool(outer)
+
+    source_prose, source_has_quotes = mask(source)
+    narration_prose, narration_has_quotes = mask(candidate)
+    if (source_prose is None or narration_prose is None
+            or not source_has_quotes or not narration_has_quotes):
+        return None
+    return source_prose, narration_prose
 
 
 def _remaining_source_notes(source_notes, body_source):
@@ -1406,6 +1449,62 @@ def repair_source_quote_delimiters(source_text, narration):
     return repaired
 
 
+def _unmarked_source_speech_problems(source, narration, source_spans, narration_spans):
+    """Catch complete verbatim speech presented without quotation delimiters.
+
+    Match whole source speech sentences, not incidental shared phrases. Only
+    inspect standalone narration sentences or speech introduced by a colon or
+    attribution comma; indirect reports embedded in prose remain acceptable.
+    Short, potentially incidental sentences require an explicit speech cue.
+    Paraphrased direct speech remains the semantic reviewer's responsibility.
+    """
+    spoken = str(narration or "")
+    tokens = list(re.finditer(r"[A-Za-z0-9]+", spoken))
+    words = [m.group().lower() for m in tokens]
+    seen = set()
+    problems = []
+    for quote, _, _ in source_spans:
+        starts, ends, source_words = _quoted_source_sentence_boundaries(quote)
+        for start in sorted(starts):
+            end = min((end for end in ends if end > start), default=start)
+            sentence = source_words[start:end]
+            width = len(sentence)
+            if not width:
+                continue
+            for i in range(len(words) - width + 1):
+                if words[i:i + width] != sentence:
+                    continue
+                a, b = tokens[i].start(), tokens[i + width - 1].end()
+                if (a, b) in seen or any(a < qend and b > qstart
+                                         for _, qstart, qend in narration_spans):
+                    continue
+                before = spoken[tokens[i - 1].end():a] if i else spoken[:a]
+                after = (spoken[b:tokens[i + width].start()]
+                         if i + width < len(tokens) else spoken[b:])
+                # A sentence boundary or an explicit speech introduction,
+                # never a word sequence embedded inside an indirect report.
+                prefix = spoken[:a].rstrip()
+                attributed = bool(re.search(
+                    r"\b(?:said|asked|answered|replied|spoke|declared|told|wrote|"
+                    r"called|cried|question|saying|responded|testified)\b[^.!?;:“”]{0,100}[:,]$",
+                    prefix, re.IGNORECASE,
+                ))
+                at_start = not i or bool(re.search(r"[.!?:][”’'\"]*\s*$", before)) or attributed
+                at_end = i + width == len(tokens) or bool(re.match(r"\s*[.!?]", after))
+                if not at_start or not at_end or (width < 6 and not attributed):
+                    continue
+                seen.add((a, b))
+                excerpt = " ".join(spoken[a:b].split())
+                if len(excerpt) > 120:
+                    excerpt = excerpt[:117] + "..."
+                problems.append(
+                    f'Direct quotation "{excerpt}" is missing quotation marks. '
+                    "Use the exact source quotation reference or source-matching curly delimiters; "
+                    "do not present verbatim direct speech as unmarked narration."
+                )
+    return problems
+
+
 def narration_quote_problems(source_text, narration):
     """Reject unbalanced quotes and quoted words that are not source-exact.
 
@@ -1479,6 +1578,10 @@ def narration_quote_problems(source_text, narration):
     problems.extend(
         narration_quote_completeness_problems(source, narration)
     )
+    if not source_structure_problems:
+        problems.extend(_unmarked_source_speech_problems(
+            source, narration, source_spans, spans
+        ))
     return problems
 
 
@@ -4229,7 +4332,12 @@ class ContentGenerator(
                     "Use each listed token exactly once in its source position, in order. "
                     "Do not repeat or paraphrase the teachings already carried by the tokens. "
                     "Write your own connected spoken prose between tokens, explicitly "
-                    "identifying speakers, actors, and their relationships. Keep every "
+                    "identifying speakers, actors, and their relationships. Retell the "
+                    "non-dialogue events from their meaning rather than copying the "
+                    "source's clause structure. Short natural speech attributions and "
+                    "necessary biblical terms may remain familiar; in a speech-heavy "
+                    "passage, do not pad the few transitions with invented details or "
+                    "repeat the dialogue to sound more original. Keep every "
                     "material event, condition, and meaning in order, without adding "
                     "unrelated events. End at the final source beat, without recap or "
                     "commentary. Do not invent words outside the selected passage. "
@@ -4369,8 +4477,9 @@ class ContentGenerator(
             "quotations. Do not expand contractions or normalize source wording. "
             "Preserve contractions, spelling, and every source word exactly; for "
             "example, do not expand a contraction such as 'didn’t' into 'did not'. "
-            "If you cannot reproduce a saying exactly, narrate it outside quotation marks. "
-            "Never invent, modernize, combine, or alter Scripture wording. "
+            "If you cannot reproduce a saying exactly, use genuine indirect narration. "
+            "Verbatim direct speech must retain its quotation marks; never remove them "
+            "to avoid quotation checks. Never invent, modernize, combine, or alter Scripture wording. "
             "Do not return the entire passage by default: select quotations "
             "for their importance and surround them with faithful original "
             "narration.\n\n"
@@ -4584,7 +4693,10 @@ class ContentGenerator(
             "self-contained saying; do not require unrelated surrounding speech "
             "or the entire passage to be quoted. Apply this especially carefully "
             "to Jesus's words: never approve a paraphrase, modernization, or "
-            "shortened fragment presented as His direct words.\n"
+            "shortened fragment presented as His direct words. Direct speech must be "
+            "marked as quotation even when its words match exactly. Do not mistake "
+            "unmarked direct dialogue for faithful indirect narration; actual indirect "
+            "paraphrase remains acceptable.\n"
             "- Punctuation: are quotation marks balanced and correctly nested? "
             "Preserve the source's double-versus-single quotation levels. Use "
             "curly double marks “…” for source double quotes and curly single "
@@ -4628,6 +4740,16 @@ class ContentGenerator(
         """Build a contextual check for natural, original spoken storytelling."""
         channel = self.channel_config.get("channel", {})
         name = str(channel.get("name", "Hear His Voice"))
+        prose = _storytelling_prose_comparison(scripture.get("text", ""), narration)
+        prose_section = (
+            "\n\nORIGINALITY COMPARISON ONLY (direct speech removed by Python)\n"
+            "SOURCE PROSE:\n" + prose[0] + "\nNARRATOR PROSE:\n" + prose[1]
+            + "\nJudge originality exclusively from these two prose views. "
+            "[DIRECT SPEECH] is a placeholder, not narration wording or evidence of copying. "
+            "Do not use full-text dialogue as evidence against originality. "
+            "Use the full texts above for redundancy, ending and natural delivery."
+            if prose is not None else ""
+        )
 
         return (
             "You are the storytelling-quality reviewer for \""
@@ -4642,6 +4764,7 @@ class ContentGenerator(
             + _narration_review_source(scripture.get("text", ""))
             + "\n\nNARRATION TO REVIEW\n"
             + str(narration or "").strip()
+            + prose_section
             + "\n\n"
             "WHAT GOOD STORYTELLING MEANS\n"
             "- The listener should hear a connected telling of what happens, "
@@ -4772,6 +4895,65 @@ class ContentGenerator(
         for key, issue_key, _category, _default in criteria:
             if not isinstance(verdict.get(key), bool) or not isinstance(verdict.get(issue_key), str):
                 return False, f"The storytelling check did not return a valid {key} assessment."
+
+        # If originality alone blocks an otherwise acceptable, quotation-heavy
+        # narration, adjudicate it using ONLY narrator prose. The full-text
+        # reviewer can otherwise mistake protected verbatim dialogue for copied
+        # narration. Do not waive originality or any other failed criterion.
+        originality_failed = (not verdict["originality"]
+                              or bool(verdict["originality_issues"].strip()))
+        other_checks_pass = all(
+            verdict[key] and not verdict[issue_key].strip()
+            for key, issue_key, _, _ in criteria if key != "originality"
+        )
+        prose = (_storytelling_prose_comparison(scripture.get("text", ""), narration)
+                 if originality_failed and other_checks_pass else None)
+        if prose is not None:
+            self.log("Storytelling originality recheck: comparing narrator prose only, with direct speech masked.")
+            recheck_prompt = (
+                "Independently assess ONLY storytelling originality in the two prose "
+                "views below. Python has removed all direct quotations from both "
+                "texts. [DIRECT SPEECH] marks their positions; ignore the markers "
+                "and do not infer or evaluate their words. Compare narrator prose "
+                "against source prose, not the removed dialogue. Reject a sustained "
+                "source-text read-through with substantial copied narrative clause "
+                "structure; do not reject ordinary short attributions, necessary "
+                "biblical terms, event order, or isolated overlapping phrases. "
+                "Speech-heavy passages may have very little surrounding prose; "
+                "natural, concise transitions are sufficient. Do not demand filler "
+                "or invented detail. Borderline cases pass. If rejecting, identify "
+                "specific unquoted prose in the supplied views and explain the "
+                "sustained overlap. Return JSON with originality (boolean) and "
+                "originality_issues (string, empty on pass).\n\n"
+                "SOURCE PROSE:\n" + prose[0] + "\n\nNARRATOR PROSE:\n" + prose[1]
+            )
+            fields = ("originality", "originality_issues")
+            recheck_schema = {
+                "type": "object",
+                "properties": {key: NARRATION_STORYTELLING_SCHEMA["properties"][key]
+                               for key in fields},
+                "required": list(fields),
+                "additionalProperties": False,
+            }
+            try:
+                response = self.llm.generate(recheck_prompt, response_format=recheck_schema)
+            except Exception as error:
+                raise ContentGenerationError(
+                    f"Narration originality recheck could not run: {error}"
+                ) from error
+            try:
+                checked = self.parse_direction(response)
+            except ContentGenerationError:
+                return False, "The prose-only originality recheck returned no parseable verdict."
+            if (not isinstance(checked, dict)
+                    or not isinstance(checked.get("originality"), bool)
+                    or not isinstance(checked.get("originality_issues"), str)):
+                return False, "The prose-only originality recheck returned an invalid verdict."
+            # Only the originality decision is replaced. A contradictory pass
+            # with nonempty issues remains a rejection in the existing gate.
+            verdict = dict(verdict, originality=checked["originality"],
+                           originality_issues=checked["originality_issues"])
+            self.log("Prose-only originality recheck: originality=" + str(verdict["originality"]))
 
         issues = []
         for key, issue_key, category, default in criteria:
@@ -4909,8 +5091,10 @@ class ContentGenerator(
         """
         deterministic_issues = (
             narration_quote_problems(
-                scripture.get("text", ""),
-                narration,
+                scripture.get("text", ""), narration,
+            )
+            + narration_quote_style_problems(
+                scripture.get("text", ""), narration,
             )
         )
         if deterministic_issues:
@@ -5163,7 +5347,7 @@ class ContentGenerator(
             "Deterministic narration fidelity": "Check balanced quotation delimiters, exact source wording, and a complete narration of this selection only.",
             "Narration ending": "End with the last source beat; if its complete final quotation is used, end with that quote. Do not add commentary or finish a speech whose words are outside the selection.",
             "Narration redundancy": "Do not restate an event or teaching already fully conveyed; preserve distinct source beats and meaningful source repetition. Use each source quotation once at its actual position.",
-            "Storytelling originality": "Retell unquoted prose in natural original wording; preserve direct quotations and all material meaning.",
+            "Storytelling originality": "Retell the unquoted events from their meaning, using natural spoken sentence structure rather than copying the source clause by clause. Keep short necessary speech attributions concise. Preserve exact direct quotations and all material meaning; do not add filler or paraphrase protected speech to increase originality.",
             "Natural delivery": "Use connected, natural spoken prose without changing, omitting, or repeating material content.",
             "Storytelling verification": "Check originality, natural delivery, and absence of substantial redundancy independently.",
             "Action attribution": "Re-read the source and independent reading. Identify who actually acts, speaks, receives an action, or changes condition. Distinguish the subject of an action from someone named in the preceding speech or writing.",
