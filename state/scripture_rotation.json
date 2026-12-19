@@ -1,7 +1,7 @@
 {
   "version": 2,
   "translation": "World English Bible Catholic (WEBC)",
-  "rotation_index": 2,
+  "rotation_index": 3,
   "books": {
     "Matthew": {
       "chapter": 4,
@@ -15,7 +15,7 @@
     },
     "Luke": {
       "chapter": 1,
-      "verse": 68,
+      "verse": 80,
       "cycles": 0
     },
     "John": {

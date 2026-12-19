@@ -401,6 +401,7 @@ NARRATION_ACCURACY_SCHEMA = {
     "properties": {
         "accurate": {"type": "boolean"},
         "issues": {"type": "string"},
+        "framing_issues": {"type": "string"},
         "actor_checks": {
             "type": "array",
             "minItems": 1,
@@ -417,7 +418,7 @@ NARRATION_ACCURACY_SCHEMA = {
             },
         },
     },
-    "required": ["accurate", "issues", "actor_checks"],
+    "required": ["accurate", "issues", "framing_issues", "actor_checks"],
     "additionalProperties": False,
 }
 
@@ -1073,6 +1074,33 @@ def _masked_source_quote_retry(source_text):
             return None
         masked = masked[:start - 1] + ref + masked[end + 1:]
     return masked, refs
+
+
+def _whole_source_speech(source_text):
+    """Return a single quotation covering the entire selected source, or None."""
+    masked = _masked_source_quote_retry(source_text)
+    if masked and masked[0].strip() == "[QUOTE_1]":
+        return masked[1]["[QUOTE_1]"]
+    return None
+
+
+def _plain_speech_attribution(value):
+    """Only a short speaker name/role and a speech verb, not scene-setting."""
+    value = normalize_typographic_punctuation(str(value or "")).strip()
+    match = re.fullmatch(
+        r"([A-Za-z]+(?:[’\-][A-Za-z]+)*(?: [A-Za-z]+(?:[’\-][A-Za-z]+)*){0,6}) "
+        r"(?:said|spoke|prophesied|prayed|declared|answered|replied|taught|cried out):",
+        value,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    # A label may be a name or a short role (including 'of' or 'from'),
+    # but must not encode an unverified temporal or situational claim.
+    if re.search(r"\b(?:before|after|during|while|when|until|then|now|once|at|in|on|near|beside)\b",
+                 match.group(1), re.IGNORECASE):
+        return None
+    return value
 
 
 def _opening_continued_speech(source_text):
@@ -2254,6 +2282,25 @@ class ContentGenerator(
 
         return merged
 
+    def _speech_visual_context(self, scripture):
+        """Advisory speech occasion; never carry it across a different passage."""
+        cached = getattr(self, "_whole_speech_context", None)
+        key = (scripture.get("reference"), scripture.get("translation"), scripture.get("text"))
+        if not cached or cached[0] != key:
+            return ""
+        return (
+            "\n\nSPEECH OCCASION (independent source reading; advisory, not Scripture):\n"
+            + (cached[1] or "The selected passage is one continuous speech.")
+            + "\nResolve the actual occasion, addressee and life stage at delivery. "
+            "Do not assume that the addressee can stand, kneel, speak or understand "
+            "unless that life stage is established. Do not infer a location from "
+            "the speaker's occupation or a future event mentioned in the speech. "
+            "If uncertain, choose a speaker-only shot or meaningful illustrative "
+            "cutaway rather than asserting an unsupported setting or listener age. "
+            "Keep this speech occasion continuous across chunks. Never use the "
+            "advisory reading to override the supplied passage."
+        )
+
     def build_segment_prompt(
         self,
         scripture,
@@ -2297,6 +2344,7 @@ class ContentGenerator(
             + ")\n\n"
             "THE SOURCE PASSAGE\n"
             + str(scripture.get("text") or "").strip()
+            + self._speech_visual_context(scripture)
             + "\n\nNARRATION BEFORE THIS CLIP (IN ORDER)\n"
             + before
             + f"\n\nASSIGNED NARRATION CLIP {index + 1} OF {len(segments)} - VISUAL FOCUS\n"
@@ -2430,6 +2478,7 @@ class ContentGenerator(
             + scripture["translation"]
             + ")\n\nSOURCE PASSAGE\n"
             + str(scripture.get("text") or "").strip()
+            + self._speech_visual_context(scripture)
             + "\n\nNARRATION BEFORE THIS CLIP (IN ORDER)\n"
             + before
             + f"\n\nASSIGNED NARRATION CLIP {index + 1} OF {len(segments)} - THE VISUAL MUST SUPPORT THIS\n"
@@ -2612,6 +2661,7 @@ class ContentGenerator(
             "do not establish accuracy.\n\n"
             "AUTHORITATIVE SOURCE PASSAGE - ONLY FACTUAL SOURCE\n"
             + str(scripture.get("text") or "").strip()
+            + self._speech_visual_context(scripture)
             + "\n\nFULL NARRATION AS ONE CONTINUOUS ACCOUNT\n"
             + " ".join(segments)
             + "\n\nCOMPLETE NUMBERED SEQUENCE IN STORY ORDER\n"
@@ -4181,11 +4231,21 @@ class ContentGenerator(
             "selection begins within a speech, identify its speaker from the reference "
             "and context where clear. Distinguish the person delivering the speech "
             "from the subject of its claims. Explicitly identify the opening speaker "
-            "in the first reading, or say that the speaker is not established; "
-            "do not assign an opening speech to a person who begins speaking only "
+            "in the first reading, or say that the speaker is not established. "
+            "For an opening speech, distinguish the occasion on which it is actually "
+            "delivered from earlier or future events mentioned in its words. Record "
+            "the established stage of the story when clear from the reference; "
+            "otherwise leave timing and setting unspecified. Do not guess a scene. "
+            "For a passage consisting solely of speech, identify the actual speaker, "
+            "audience and their life stage AT THE TIME OF DELIVERY in the first reading, "
+            "not the stage of life or location of a person mentioned or predicted in "
+            "the speech. If an immediate context or location is not established, say "
+            "that it is unspecified, rather than inferring a place from someone's role. "
+            "Do not assign an opening speech to a person who begins speaking only "
             "later in the selection. If it ends before the words of a speech, record "
-            "only the introduction. Use surrounding biblical context only to resolve "
-            "identities when clear; do not add earlier or later events or quotations. "
+            "only the introduction. Use clear immediate context only to resolve "
+            "identities and the occasion of the selected events; do not add earlier "
+            "or later events or quotations. "
             "When an identity is genuinely uncertain, say so and retain a neutral role. "
             "Return JSON with source_checks, an ordered array of objects with evidence "
             "(an exact consecutive excerpt of the selected source) and interpretation "
@@ -4267,6 +4327,30 @@ class ContentGenerator(
             )
         )
 
+        # An entirely quoted selection contains no narrative events to retell
+        # outside its speech. Let the model identify the speaker only; Python
+        # appends the complete quotation, so padding and duplicate paraphrase
+        # cannot survive even a false positive from an LLM reviewer.
+        whole_speech = _whole_source_speech(scripture.get("text"))
+        if whole_speech:
+            return (
+                "Identify the person actually delivering the selected Scripture speech "
+                "at the time it is spoken. Return JSON with one field, narration, "
+                "containing ONLY a short name or role followed by one speaking verb "
+                "and a colon. Use the established spelling of the selected translation "
+                "for a known name. Use said, spoke, prophesied, prayed, declared, answered, "
+                "replied, taught, or cried out as appropriate. If the speaker is "
+                "genuinely unspecified, use a neutral role. No dates, scene-setting, "
+                "additional sentences, paraphrase, quotation, or quotation token. "
+                "Python will append the entire exact source speech. Do not reproduce "
+                "or summarize its content; there are no other selected events to retell.\n\n"
+                "REFERENCE: " + scripture["reference"] + " (" + scripture["translation"] + ")\n\n"
+                "SELECTED SPEECH (for identifying the speaker, not output):\n" + whole_speech
+                + ("\n\nINDEPENDENT SOURCE READING (advisory):\n" + source_notes if source_notes else "")
+                + ("\n\nRETRY REQUIREMENTS:\n" + feedback if feedback else "")
+                + "\n\nReturn only the brief speaker attribution in narration, ending with a colon."
+            )
+
         opening = _opening_continued_speech(scripture.get("text"))
         if opening:
             _, body_source = opening
@@ -4337,7 +4421,14 @@ class ContentGenerator(
                     "source's clause structure. Short natural speech attributions and "
                     "necessary biblical terms may remain familiar; in a speech-heavy "
                     "passage, do not pad the few transitions with invented details or "
-                    "repeat the dialogue to sound more original. Keep every "
+                    "repeat the dialogue to sound more original. If the selection "
+                    "starts with speech, use a concise attribution to the known "
+                    "speaker. A speaker's words do not establish the time, place "
+                    "or circumstances of their delivery. Do not add a before/after "
+                    "claim, setting, or event unless established by the passage or "
+                    "its clear immediate context. For a selection consisting solely "
+                    "of speech, a brief accurate attribution followed by the exact "
+                    "speech is sufficient. Keep every "
                     "material event, condition, and meaning in order, without adding "
                     "unrelated events. End at the final source beat, without recap or "
                     "commentary. Do not invent words outside the selected passage. "
@@ -4436,6 +4527,13 @@ class ContentGenerator(
             "the action to a different person. If the passage begins within a speech, "
             "preserve that continuation as speech or clearly attributed indirect narration; "
             "use the source-supported speaker or a neutral attribution if not established. "
+            "When the selection opens with speech, name the known speaker plainly. "
+            "Do not infer the timing, setting, character condition or occasion of the "
+            "speech from events it predicts or recalls. Only describe those circumstances "
+            "when established by the passage or its clear immediate context. When the "
+            "selection consists entirely of speech, a brief accurate attribution and "
+            "the speech itself are sufficient; do not invent an introductory scene "
+            "to meet the storytelling goal. "
             "If the passage ends with an introduction to speech whose words are outside "
             "the selection, end with a complete sentence reporting that the person spoke "
             "or prophesied, not a dangling 'saying,' or invented dialogue. Preserve the "
@@ -4443,9 +4541,10 @@ class ContentGenerator(
             "of encounters (including dreams), and distinguish a completed act "
             "from an instruction. Do not turn unspecified identities into material new claims. Quote only "
             "actual source speech; keep indirect reports as indirect narration. "
-            "The result must be a purposeful hybrid, "
-            "not a complete read-through and not a paraphrase of every line; "
-            "your job is not to quote it back wholesale. Except for selected "
+            "For a passage with narrative prose, the result must be a purposeful hybrid, "
+            "not a complete read-through and not a paraphrase of every line. "
+            "For an entirely quoted speech, preserve its full meaningful content "
+            "without inventing a story around it. Except for selected "
             "verbatim quotations, do not follow the source sentence by sentence "
             "or preserve its wording and syntax mechanically. Build natural "
             "spoken sentences that connect related actions and carry the listener "
@@ -4480,9 +4579,10 @@ class ContentGenerator(
             "If you cannot reproduce a saying exactly, use genuine indirect narration. "
             "Verbatim direct speech must retain its quotation marks; never remove them "
             "to avoid quotation checks. Never invent, modernize, combine, or alter Scripture wording. "
-            "Do not return the entire passage by default: select quotations "
+            "Do not return a narrative passage verbatim by default: select quotations "
             "for their importance and surround them with faithful original "
-            "narration.\n\n"
+            "narration. For an entirely quoted speech, an accurate brief attribution "
+            "and the source speech may be the whole telling.\n\n"
             "CHANNEL DESCRIPTION\n"
             + description
             + "\n\nSCRIPTURE REFERENCE\n"
@@ -4513,7 +4613,9 @@ class ContentGenerator(
                 "\n\nINDEPENDENT SOURCE READING (advisory; the selected passage is authoritative)\n"
                 + source_notes
                 + "\nUse this reading to resolve speakers and participants and preserve the "
-                "ordered material beats. If a reading conflicts with the source, follow "
+                "ordered material beats. If the opening is a speech, use the established "
+                "speaker and occasion; omit uncertain time or place details. If a reading "
+                "conflicts with the source, follow "
                 "the source, not the reading. Do not narrate its labels or notes."
             )
 
@@ -4609,6 +4711,42 @@ class ContentGenerator(
         channel = self.channel_config.get("channel", {})
         name = str(channel.get("name", "Hear His Voice"))
 
+        whole_speech = _whole_source_speech(scripture.get("text", ""))
+        if whole_speech:
+            return (
+                "You are checking the narrator's brief attribution of a single "
+                "Scripture speech. Python has already confirmed that the entire "
+                "selected quotation is reproduced exactly once, in order. Do not "
+                "recheck or rewrite the words of the quotation. Your task is ONLY "
+                "to decide whether the actual speaker named in the narrator prose "
+                "is the person delivering the speech in this reference, and whether "
+                "the speaking verb is faithful. Distinguish the person SPEAKING "
+                "from the people or future events mentioned in the speech. A neutral "
+                "role is acceptable only if the speaker is genuinely unspecified. "
+                "Do not demand a time, place, prior event or audience in the brief "
+                "attribution; the selected speech does not require an invented scene.\n\n"
+                "REFERENCE: " + scripture["reference"] + " (" + scripture["translation"] + ")\n\n"
+                "SOURCE SPEECH:\n" + whole_speech
+                + ("\n\nINDEPENDENT SOURCE READING (advisory):\n" + source_notes if source_notes else "")
+                + "\n\nCOMPLETE NARRATION:\n" + narration
+                + "\n\nReturn accurate (boolean), issues (string), framing_issues "
+                "(string, empty if no material attribution error), and actor_checks "
+                "(one item with event, source_actor, narration_actor, same_identity). "
+                "Record the speaker actually named in the prose, not a name inferred "
+                "from the quoted words or the independent reading. Accurate must be "
+                "false if the attribution is materially wrong. A brief correct "
+                "attribution followed by the full speech is sufficient."
+            )
+
+        prose = _storytelling_prose_comparison(scripture.get("text", ""), narration)
+        framing_section = (
+            "\n\nNARRATOR PROSE FOR FACTUAL REVIEW (speech masked, not deleted)\n"
+            "SOURCE PROSE:\n" + prose[0] + "\nNARRATOR PROSE:\n" + prose[1]
+            + "\n[DIRECT SPEECH] marks a quotation, not a spoken phrase. Review every "
+            "additional factual claim in the narrator prose, particularly attribution "
+            "and scene-setting before a quotation."
+            if prose is not None else ""
+        )
         return (
             "You are the accuracy checker for \""
             + name
@@ -4633,8 +4771,25 @@ class ContentGenerator(
                "Do not accept a reading that conflicts with it.\n\n" if source_notes else "")
             + "THE NARRATION IN QUESTION\n"
             + str(narration or "").strip()
+            + framing_section
             + "\n\n"
             "JUDGE IT ON THESE POINTS ONLY\n"
+            "- FIRST check narrator framing independently of source coverage and exact "
+            "quotations. Read the actual words outside quotation marks, including any "
+            "introductory clause, and check the factual claims they ADD to the source: "
+            "who is speaking, when the event occurs relative to other events, where "
+            "it occurs, and each person's actual state. Do not infer the narrator's "
+            "intended wording or silently correct a false timing claim. A prophecy or "
+            "recollection is not evidence that its delivery occurred at the time of "
+            "the event it describes. Accept harmless plausible detail, but reject "
+            "unsupported material timing, setting or state claims and contradictions "
+            "of established context. When the source is an excerpt of speech, its "
+            "speaker should be identified if established by the reference and reading; "
+            "if genuinely unknown, accept neutral attribution. Check the words the "
+            "narrator actually uses to identify the speaker; do not silently supply "
+            "the correct name in your review. Exact reproduction of the entire speech "
+            "does not excuse faulty introductory prose. Record all material framing "
+            "defects in framing_issues, even if every source claim is present.\n"
             + ("- Opening speech: the passage starts in a continued quotation. Identify "
                "its speaker separately from the subject of the claims. It precedes the "
                "remaining events; do not assign it to someone who starts speaking later. "
@@ -4706,8 +4861,13 @@ class ContentGenerator(
             "and never speak a chapter, verse, or reference. Reject invented identities or "
             "titles that materially misrepresent a character.\n\n"
             "RETURN\n"
-            "Return exactly ONE object with three fields, and nothing "
+            "Return exactly ONE object with four fields, and nothing "
             "else:\n"
+            "- \"framing_issues\": a string identifying any material factual error "
+            "or ambiguity in narrator prose (including the opening speaker and "
+            "chronology). Quote the offending narrator words and explain the source "
+            "conflict or unsupported material claim; empty only when this check passes. "
+            "This verdict is enforced independently of accurate and actor_checks.\n"
             "- \"actor_checks\": a nonempty ordered array of objects, each with event "
             "(a short description of the material action, saying, or change of state), "
             "source_actor (the resolved source participant), and narration_actor (the "
@@ -5104,10 +5264,23 @@ class ContentGenerator(
         if ending_problem:
             return False, "STORYTELLING QUALITY: Narration ending: " + ending_problem
 
-        complete, coverage_issues = self.verify_narration_coverage(
-            scripture,
-            narration
-        )
+        whole_speech = _whole_source_speech(scripture.get("text", ""))
+        if whole_speech:
+            expected_speech = repair_quote_spacing_and_terminal_punctuation(
+                " ".join(normalize_typographic_punctuation(whole_speech).split())
+            )
+            prefix = narration[:-len(expected_speech)].strip() if narration.endswith(expected_speech) else ""
+            if not _plain_speech_attribution(prefix) or narration != prefix + " " + expected_speech:
+                return False, "Narrator framing: A speech-only selection must contain just its short speaker attribution and the entire exact source quotation once."
+            # Exact whole-quotation equality proves complete coverage and order;
+            # no paraphrased restatement can be included in the fixed structure.
+            self.log("Narration coverage: complete single source quotation matched exactly.")
+            complete, coverage_issues = True, ""
+        else:
+            complete, coverage_issues = self.verify_narration_coverage(
+                scripture,
+                narration
+            )
         if not complete:
             if _opening_continued_speech(scripture.get("text", "")):
                 self.log("Rejected assembled narration (coverage): " + narration)
@@ -5194,6 +5367,12 @@ class ContentGenerator(
                 for item in actor_checks
             )
         )
+        framing_issues = verdict.get("framing_issues")
+        if not isinstance(framing_issues, str):
+            return False, "The accuracy check did not assess narrator framing."
+        self.log("Narration framing review: " + (framing_issues.strip() or "passed"))
+        if framing_issues.strip():
+            return False, "Narrator framing: " + framing_issues.strip()
         if mismatches:
             return False, "\n".join(mismatches)
 
@@ -5208,6 +5387,14 @@ class ContentGenerator(
                 )
 
             return False, issues
+
+        if whole_speech:
+            # The checked short attribution is the only narrator prose. Exact
+            # speech and its fixed framing already establish originality scope,
+            # no extra recap, and a natural ending, without a subjective demand
+            # to paraphrase Scripture to create 'original' narration.
+            self.log("Narration storytelling: concise verified attribution and exact source speech; no repeated prose or recap.")
+            return True, ""
 
         storytelling_passes, storytelling_issues = self.verify_narration_storytelling(
             scripture,
@@ -5331,6 +5518,13 @@ class ContentGenerator(
         # the writer. The original diagnostics remain in the logs. The independent
         # source reading supplies passage-specific guidance without candidate bias.
         source_notes = self.review_narration_source(scripture) if verify else ""
+        whole_speech = _whole_source_speech(scripture.get("text", ""))
+        self._whole_speech_context = (
+            (scripture.get("reference"), scripture.get("translation"), scripture.get("text")),
+            source_notes.splitlines()[0] if source_notes else "",
+        ) if whole_speech else None
+        if whole_speech:
+            self.log("Narration uses exact whole-source speech; generating only its brief speaker attribution.")
         opening = _opening_continued_speech(scripture.get("text", ""))
         quote_references = _source_quote_references(opening[1] if opening else scripture.get("text", ""))
         response_schema = NARRATION_SCHEMA
@@ -5353,7 +5547,7 @@ class ContentGenerator(
             "Action attribution": "Re-read the source and independent reading. Identify who actually acts, speaks, receives an action, or changes condition. Distinguish the subject of an action from someone named in the preceding speech or writing.",
             "Content completeness": ("Cover every distinct material beat in REMAINING SOURCE, in order. The opening quotation is supplied automatically; do not repeat it. Preserve the final event and do not invent the following speech."
                                      if opening else "Check every distinct material beat in the source reading against the selection, including the opening and final event, material relationships and causes. Do not import the missing words of a speech beyond the selection."),
-            "Biblical accuracy": "Compare the whole narration against the selected source, checking identities, actions, conditions, dialogue, and sequence. Do not import other passages or obey an interpretation that conflicts with the source.",
+            "Biblical accuracy": "Compare the whole narration against the selected source, checking identities, actions, conditions, dialogue, sequence, and every factual claim added outside direct speech. Name the established opening speaker; omit unsupported timing, setting or character-state claims. For speech-only selections, use a brief attribution, not invented scene-setting. Do not import other passages or obey an interpretation that conflicts with the source.",
         }
 
         def remember_feedback(category, _message):
@@ -5382,13 +5576,13 @@ class ContentGenerator(
         attempt = 0
         # Keep the proven first-attempt path. Only change the writing strategy
         # after a quotation-related failure, and only with complete source refs.
-        masked_retry = None if opening else _masked_source_quote_retry(scripture.get("text", ""))
+        masked_retry = None if opening or whole_speech else _masked_source_quote_retry(scripture.get("text", ""))
         reference_only = False
         reported_unavailable = False
 
         while True:
             attempt += 1
-            if not opening and not reference_only and any(
+            if not opening and not whole_speech and not reference_only and any(
                 category.startswith("Quotation ") or category == "Deterministic narration fidelity"
                 for category in feedback_by_category
             ):
@@ -5427,6 +5621,18 @@ class ContentGenerator(
                     f"Narration attempt {attempt} rejected ({error}) - writing again..."
                 )
                 continue
+
+            if whole_speech:
+                attribution = _plain_speech_attribution(narration)
+                if not attribution:
+                    self.log(
+                        f"Narration attempt {attempt} rejected (A speech-only passage "
+                        "needs only a short speaker name or role followed by a speech verb "
+                        "and colon; Python supplies the quotation.) - writing again..."
+                    )
+                    remember_feedback("Speaker attribution", "")
+                    continue
+                narration = attribution + " " + whole_speech
 
             narration = repair_source_word_punctuation(
                 scripture.get("text", ""),
@@ -5571,6 +5777,8 @@ class ContentGenerator(
                         remember_feedback("Storytelling verification", detail)
             elif str(issues).startswith("Action attribution:"):
                 remember_feedback("Action attribution", issues)
+            elif str(issues).startswith("Narrator framing:"):
+                remember_feedback("Biblical accuracy", issues)
             elif any(
                 marker in str(issues).lower()
                 for marker in ("omits", "omitted", "missing", "incomplete", "coverage")
@@ -5757,6 +5965,11 @@ class ContentGenerator(
             "subject. If the previous shot and the rejected shot both show a group "
             "conversation, choose a clearly different visible focal arrangement, "
             "such as one listener in close-up or a relevant illustrative object detail. "
+            "If both the rejected shot and either preserved neighbor repeat the same "
+            "group tableau, do not return another shot of that same tableau with only "
+            "a new angle; choose a visibly different focal subject, a speaker-only "
+            "portrait, a listener-only reaction if appropriate, or a source-related "
+            "symbolic/detail shot. Keep the event and life stage unchanged. "
             "For a question or answer, do not replay an earlier action merely because "
             "it is discussed. Do not rely on lighting or adjective changes, and do not "
             "invent a new action. Prefer a natural alternate composition over "
