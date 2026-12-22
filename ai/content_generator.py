@@ -680,7 +680,13 @@ def repair_quote_spacing_and_terminal_punctuation(text):
 
         # A terminal mark already inside the quotation makes an immediately
         # following sentence mark redundant. Preserve the source punctuation.
-        if close_index > 0 and value[close_index - 1] in ".?!":
+        # The outer closer of nested speech can immediately follow another
+        # balanced closer, e.g. .’”. Walk back through actual closing
+        # delimiters, not apostrophes or arbitrary quote-like characters.
+        previous_index = close_index - 1
+        while previous_index in closing_positions:
+            previous_index -= 1
+        if previous_index >= 0 and value[previous_index] in ".?!":
             extra_index = close_index + 1
             if (
                 extra_index < len(value)
@@ -723,10 +729,12 @@ def normalize_generated_content_fields(content):
                 normalized_visuals.append(visual)
                 continue
             item = dict(visual)
-            for field in ("search_query", "sentence"):
-                value = item.get(field)
-                if isinstance(value, str):
-                    item[field] = normalize_typographic_punctuation(value)
+            # Sentence fragments are already cut from the fully normalized
+            # narration. Reinterpreting their quote marks without the opening
+            # context can turn a nested closing mark into an opening mark.
+            value = item.get("search_query")
+            if isinstance(value, str):
+                item["search_query"] = normalize_typographic_punctuation(value)
             normalized_visuals.append(item)
         normalized["visuals"] = normalized_visuals
 
@@ -1171,6 +1179,131 @@ def _storytelling_prose_comparison(source_text, narration):
     return source_prose, narration_prose
 
 
+def _cited_quote_attribution_contexts(source_text, narration):
+    """Align uniquely matching fulfilled-prophecy citations with their lead-ins.
+
+    The quoted words alone do not establish who is speaking at this story
+    moment. Keep the original introduction to each matching quote visible to
+    the accuracy reviewer. Do not guess if a quotation has ambiguous matches.
+    """
+    def outer_contexts(text):
+        spans, errors = _scan_quoted_spans(text)
+        if errors:
+            return []
+        outer = [(quote, start, end) for quote, start, end in spans
+                 if not any(a < start and b > end for _, a, b in spans)]
+        previous_end = 0
+        contexts = []
+        for quote, start, end in outer:
+            lead = text[previous_end:start - 1].strip()
+            # Keep the two preceding sentences for attribution and antecedent.
+            lead = " ".join(re.split(r"(?<=[.!?])\s+", lead)[-2:])
+            contexts.append((tuple(_normalize_words(quote)), lead))
+            previous_end = end + 1
+        return contexts
+
+    source = outer_contexts(_narration_review_source(source_text))
+    # Only explicit fulfillment citations are in scope. Ordinary dialogue
+    # and speech-only selections keep their existing verification path.
+    citations = {
+        words for words, lead in source
+        if re.search(r"\bfulfill(?:ed|ment)\b", re.split(r"(?<=[.!?])\s+", lead)[-1], re.IGNORECASE)
+        and re.search(r"\b(?:spoken|written|said)\s+(?:by|through)\b",
+                      re.split(r"(?<=[.!?])\s+", lead)[-1], re.IGNORECASE)
+    }
+    if not citations:
+        return []
+    pairs = []
+    for words, lead in outer_contexts(narration):
+        if words not in citations:
+            continue
+        matches = [source_lead for source_words, source_lead in source
+                   if source_words == words]
+        if words and len(matches) == 1:
+            pairs.append((matches[0], lead))
+    return pairs
+
+
+def _cited_prophecy_requotation_problem(contexts):
+    """Reject a clearly invented in-scene recitation of an earlier citation.
+
+    Narrow deterministic case: the source introduces fulfilled words spoken
+    or written through/by an earlier speaker, while the candidate explicitly
+    describes a fresh recitation and a scene-time cue immediately before
+    those same words. Other attribution cases go to the accuracy reviewer.
+    """
+    for _source_lead, candidate_lead in contexts:
+        introduction = re.split(r"(?<=[.!?])\s+", candidate_lead)[-1]
+        # Look for an active new delivery, not a passive reference to words
+        # quoted long ago or a transition to fulfillment of a written text.
+        fresh_recitation = re.search(
+            r"\b(?:said|spoke|declared|answered|replied)(?:\s+then)?\s*,?\s*"
+            r"(?:quoting|reciting|repeating|reading)\b"
+            r"|\bthen\s+(?:(?:he|she|they)\s+)?(?:quoted|recited|repeated|read)\b",
+            introduction, re.IGNORECASE,
+        )
+        scene_time = re.search(
+            r"\b(?:then|at that moment|as (?:he|she|they) (?:stood|sat|walked) there)\b",
+            introduction, re.IGNORECASE,
+        )
+        # An explicit historical framing is not an in-scene recitation.
+        historical = fresh_recitation and re.search(
+            r"\b(?:long ago|formerly|previously|beforehand|earlier|had (?:spoken|said|written|quoted|recited))\b",
+            introduction[:fresh_recitation.start()], re.IGNORECASE,
+        )
+        if fresh_recitation and scene_time and not historical:
+            return (
+                "The source introduces an earlier citation as fulfilled, not as a "
+                "new recitation in the current scene. Remove the invented act of "
+                "speaking and introduce the quotation as the earlier prophecy "
+                "or testimony fulfilled by the event."
+            )
+    return ""
+
+
+def _copied_narrative_prose_problem(source_text, narration):
+    """Catch exact or near-verbatim read-throughs of substantial mixed prose.
+
+    Mask protected dialogue before comparing words. Reject near-copies only
+    when long, consecutive matches account for nearly all the narrator prose,
+    not when a retelling merely uses familiar words or short source phrases.
+    Speech-heavy selections and borderline cases stay with the existing reviewer.
+    """
+    prose = _storytelling_prose_comparison(source_text, narration)
+    if prose is None:
+        return ""
+    source_words, candidate_words = (
+        _normalize_words(value.replace("[DIRECT SPEECH]", ""))
+        for value in prose
+    )
+    # Keep the existing substantial-narrator-material scope:
+    # at least 40 words and 40% of the source.
+    # Do not force a new telling around a passage made mostly of direct speech.
+    if (len(source_words) < 40
+            or len(source_words) * 5 < len(_normalize_words(source_text)) * 2):
+        return ""
+    if source_words == candidate_words:
+        return (
+            "The substantial unquoted narrative prose is identical to the "
+            "source. Retell those events and transitions in natural spoken "
+            "sentences, preserving every material event and exact quotation."
+        )
+    if candidate_words:
+        # Long monotonic matching blocks distinguish near-verbatim clauses
+        # from isolated shared vocabulary, names and ordinary attributions.
+        copied = sum(block.size for block in difflib.SequenceMatcher(
+            None, source_words, candidate_words, autojunk=False
+        ).get_matching_blocks() if block.size >= 8)
+        if copied * 100 >= len(source_words) * 85 and copied * 100 >= len(candidate_words) * 90:
+            return (
+                "The substantial unquoted narration is almost entirely copied "
+                "in long consecutive source phrases. Retell the events in natural "
+                "spoken sentences, not just with minor substitutions. Preserve "
+                "every material event and exact quotation."
+            )
+    return ""
+
+
 def _remaining_source_notes(source_notes, body_source):
     """Keep grounded interpretations of the remaining source, not the opening speech."""
     body_words = " " + " ".join(_normalize_words(body_source)) + " "
@@ -1185,14 +1318,15 @@ def _remaining_source_notes(source_notes, body_source):
     return "\n".join(lines)
 
 def _terminal_quote_ending_problem(source_text, narration):
-    """Enforce the writer's ending contract for a complete final source speech.
+    """Enforce the ending contract when the last complete source quote is used.
 
     When the passage ends in direct speech and the telling reproduces that
     entire final quotation, no further source event remains to narrate after
     it. Put attribution/context before the speech and end with its last words.
-    This deliberately does not guess semantic repetition for paraphrased or
-    partial sayings, or for passages with source prose after the final quote.
-    Those cases remain the contextual storytelling reviewer's responsibility.
+    Conversely, a complete independent narrative sentence after the last quote
+    must not disappear merely because the writer reached the last quotation.
+    Leave partial sayings, ambiguous trailing attributions and semantic
+    completeness of a nonempty narrative ending to the contextual reviewers.
     Never trim the narration automatically: regenerate with specific feedback.
     """
     source = _normalize_source_quote_continuations(source_text).strip()
@@ -1202,15 +1336,27 @@ def _terminal_quote_ending_problem(source_text, narration):
     if source_problems or narration_problems:
         return ""
 
-    # Only a complete, outer quotation at the actual end of the source.
-    terminal = next((
-        quoted for quoted, start, end in source_spans
-        if not source[end + 1:].strip(" .!?\t\r\n")
-        and not any(other_start < start and other_end > end
-                    for _, other_start, other_end in source_spans)
-    ), None)
-    if not terminal:
+    # Identify the last outer quote independently of whether prose follows.
+    outer = [(quoted, start, end) for quoted, start, end in source_spans
+             if not any(a < start and b > end for _, a, b in source_spans)]
+    if not outer:
         return ""
+    terminal, _, source_end = outer[-1]
+    source_tail = source[source_end + 1:].strip()
+    ends_in_quote = not source_tail.strip(" .!?\t\r\n")
+    if not ends_in_quote:
+        # A postposed speech attribution, editorial gloss or unfinished
+        # clause is not a separately established following narrative event.
+        if (not re.match(r"[A-Z]", source_tail)
+                or not re.search(r"[.!?][’”]*$", terminal)
+                or not re.search(r"[.!?]$", source_tail)
+                or _plain_speech_attribution(source_tail.rstrip(".!?") + ":")
+                or re.fullmatch(
+                    r"[^.!?]+?\b(?:said|asked|spoke|replied|answered|declared) "
+                    r"(?:this|these (?:words|things)|to [^.!?]+)(?: to [^.!?]+)?[.!?]",
+                    source_tail, re.IGNORECASE,
+                )):
+            return ""
 
     terminal_words = _normalize_words(terminal)
     for quoted, start, end in narration_spans:
@@ -1220,7 +1366,14 @@ def _terminal_quote_ending_problem(source_text, narration):
                for _, other_start, other_end in narration_spans):
             continue
         tail = value[end + 1:].strip()
-        if _normalize_words(tail):
+        if not ends_in_quote and not _normalize_words(tail):
+            return (
+                "The narration stops at the last quotation, but the selected "
+                "source continues with: " + repr(source_tail) + ". "
+                "Retell the following narrative event(s) after the quotation; "
+                "do not end at the last spoken words when the source continues."
+            )
+        if ends_in_quote and _normalize_words(tail):
             return (
                 "The entire final source quotation has already been delivered, "
                 "but the narration continues with: " + repr(tail) + ". "
@@ -4035,7 +4188,9 @@ class ContentGenerator(
 
             visuals.append({
                 "search_query": query,
-                "sentence": normalize_typographic_punctuation(segment),
+                # Keep the exact fragment of the approved narration, even
+                # if a nested quotation started in an earlier segment.
+                "sentence": segment,
             })
 
         title = str(
@@ -4391,8 +4546,11 @@ class ContentGenerator(
                    "write its literal words next to the token or invent other tokens. "
                    if refs else "Do not invent direct speech. ")
                 + "Keep written statements written, not spoken. Use curly punctuation. "
-                "Avoid repeated beats or a recap. Write your own narration between the "
-                "quotation tokens; do not simply copy the source or the interpretation.\n\n"
+                "A prophecy or writing cited by the Gospel narrator is not a new speech "
+                "by a character in the current scene. Preserve its original attribution. "
+                "Avoid repeated beats or a recap. Write your own narration before, between "
+                "and after quotation tokens wherever the source includes prose; "
+                "do not simply copy the source or the interpretation.\n\n"
                 + ("CHANNEL RULES:\n" + rules + "\n\n" if rules else "")
                 + ("RETRY REQUIREMENTS:\n" + feedback + "\n\n" if feedback else "")
                 + "Return only the narration field, covering REMAINING SOURCE EVENTS in order."
@@ -4415,7 +4573,11 @@ class ContentGenerator(
                     "Do not type any direct quotation or put marks around a token. "
                     "Use each listed token exactly once in its source position, in order. "
                     "Do not repeat or paraphrase the teachings already carried by the tokens. "
-                    "Write your own connected spoken prose between tokens, explicitly "
+                    "A token for an earlier prophecy or writing cited by the Gospel narrator "
+                    "does not represent a new speech by a character in the current scene. "
+                    "Introduce it as the earlier citation, not an invented recitation. "
+                    "Write your own connected spoken prose before, between and after tokens "
+                    "wherever the source includes narrative events, explicitly "
                     "identifying speakers, actors, and their relationships. Retell the "
                     "non-dialogue events from their meaning rather than copying the "
                     "source's clause structure. Short natural speech attributions and "
@@ -4431,7 +4593,9 @@ class ContentGenerator(
                     "speech is sufficient. Keep every "
                     "material event, condition, and meaning in order, without adding "
                     "unrelated events. End at the final source beat, without recap or "
-                    "commentary. Do not invent words outside the selected passage. "
+                    "commentary. The last token is not an automatic ending: if the source "
+                    "continues with prose after it, narrate those remaining events in order. "
+                    "Do not invent words outside the selected passage. "
                     "Use curly punctuation in your own prose.\n\n"
                     "REFERENCE: " + scripture["reference"] + " (" + scripture["translation"] + ")\n\n"
                     "AUTHORITATIVE SOURCE WITH INLINE SPEECH TOKENS:\n" + masked + "\n\n"
@@ -4541,6 +4705,9 @@ class ContentGenerator(
             "of encounters (including dreams), and distinguish a completed act "
             "from an instruction. Do not turn unspecified identities into material new claims. Quote only "
             "actual source speech; keep indirect reports as indirect narration. "
+            "When the Gospel narrator cites an earlier prophecy or writing to explain "
+            "fulfillment, preserve that attribution and its historical occasion; do not "
+            "invent a character speaking or reciting those words in the present scene. "
             "For a passage with narrative prose, the result must be a purposeful hybrid, "
             "not a complete read-through and not a paraphrase of every line. "
             "For an entirely quoted speech, preserve its full meaningful content "
@@ -4684,8 +4851,10 @@ class ContentGenerator(
             "\n\nFINAL STORYTELLING CHECK BEFORE RETURNING: Read the ending "
             "against the final source beat. Do not repeat a quoted teaching in "
             "narrator prose to make the retelling sound more original. If the "
-            "final source speech is quoted in full, finish with it; do not append "
-            "a recap or reflection. Verify that every material earlier event and "
+            "source itself ends in a quotation and that quotation is quoted in full, "
+            "finish with it; do not append a recap or reflection. If the source has "
+            "narrative events after its final quotation, retell them after that speech. "
+            "Verify that every material earlier event and "
             "named source attribution is still present, including completed acts "
             "rather than merely intentions or requests."
         )
@@ -4747,6 +4916,24 @@ class ContentGenerator(
             "and scene-setting before a quotation."
             if prose is not None else ""
         )
+        quotation_contexts = _cited_quote_attribution_contexts(
+            scripture.get("text", ""), narration
+        )
+        citation_section = (
+            "\n\nMATCHED QUOTATION INTRODUCTIONS (exact quoted words matched by Python)\n"
+            "For each pair, compare the actual source introduction to the candidate "
+            "introduction. Distinguish the Gospel narrator citing an earlier prophecy "
+            "or writing from a person uttering dialogue in the current scene. A person "
+            "whose action fulfills a prophecy is not thereby its speaker. If the "
+            "candidate adds an act of speaking or recitation not present in the source, "
+            "record a framing_issues defect even when the quotation words match exactly. "
+            "Do not take a candidate-only speaking event as a source event.\n"
+            + "\n".join(
+                f"SOURCE INTRODUCTION: {source_lead}\nCANDIDATE INTRODUCTION: {candidate_lead}"
+                for source_lead, candidate_lead in quotation_contexts
+            )
+            if quotation_contexts else ""
+        )
         return (
             "You are the accuracy checker for \""
             + name
@@ -4772,6 +4959,7 @@ class ContentGenerator(
             + "THE NARRATION IN QUESTION\n"
             + str(narration or "").strip()
             + framing_section
+            + citation_section
             + "\n\n"
             "JUDGE IT ON THESE POINTS ONLY\n"
             "- FIRST check narrator framing independently of source coverage and exact "
@@ -4805,7 +4993,10 @@ class ContentGenerator(
             "participant the NARRATION literally assigns that same event to. Do not silently "
             "correct an explicit wrong actor to match your knowledge of the source. "
             "Record these comparisons in actor_checks, including each material change "
-            "of condition and any shift between characters. Preserve who is responsible "
+            "of condition and any shift between characters. For every quoted prophecy "
+            "or earlier writing, check its actual source attribution and whether the "
+            "candidate invents a new occasion of delivery. Never use the candidate's "
+            "description of an event as evidence that the source contains it. Preserve who is responsible "
             "for each action, who receives it, "
             "and the relationships between them. Reject a material change of agency, "
             "not a plausible description of how an established action is carried out. "
@@ -4987,7 +5178,8 @@ class ContentGenerator(
             "events or teachings, or brief natural transitions. Do not require "
             "a shorter episode or impose a word-count threshold. Borderline cases pass.\n\n"
             "INDEPENDENT DECISIONS - NO TRADEOFFS\n"
-            "First identify the final distinct source event or saying, where it "
+            "Read all the way to the actual end of the source, including prose after "
+            "its last quotation. First identify the final distinct source event or saying, where it "
             "is delivered in the narration, and whether any later narrator prose "
             "merely restates earlier content. Check for paraphrased repetitions "
             "throughout the narration, including introductions that repeat the "
@@ -5187,9 +5379,12 @@ class ContentGenerator(
             "is not an omission. Check whether an important cause, relationship, or "
             "circumstance is lost in a way that materially changes the story or meaning. "
             "Check distinct events separately, including whether a completed act "
-            "is actually narrated rather than only sought or intended. Preserve "
+            "is actually narrated rather than only sought or intended; preserve the "
+            "resulting change of state, not merely travel or arrival preceding it. Preserve "
             "named attributions when they establish the connection to a prophecy "
-            "or testimony. Accept equivalent phrasing and natural compression "
+            "or testimony. Pay particular attention to any prose after the last source "
+            "quotation: a command or invitation does not itself convey the resulting "
+            "action or response. Accept equivalent phrasing and natural compression "
             "that preserves their meaning.\n\n"
             "This is a purposeful retelling, not a full read-through: do not "
             "reject the omission of repetitive wording, minor incidental "
@@ -5261,8 +5456,21 @@ class ContentGenerator(
             return False, "\n".join(deterministic_issues)
 
         ending_problem = _terminal_quote_ending_problem(scripture.get("text", ""), narration)
+        originality_problem = _copied_narrative_prose_problem(scripture.get("text", ""), narration)
+        storytelling_issues = []
         if ending_problem:
-            return False, "STORYTELLING QUALITY: Narration ending: " + ending_problem
+            storytelling_issues.append("Narration ending: " + ending_problem)
+        if originality_problem:
+            storytelling_issues.append("Storytelling originality: " + originality_problem)
+        if storytelling_issues:
+            return False, "STORYTELLING QUALITY: " + "\n".join(storytelling_issues)
+
+        quotation_contexts = _cited_quote_attribution_contexts(
+            scripture.get("text", ""), narration
+        )
+        citation_problem = _cited_prophecy_requotation_problem(quotation_contexts)
+        if citation_problem:
+            return False, "Narrator framing: " + citation_problem
 
         whole_speech = _whole_source_speech(scripture.get("text", ""))
         if whole_speech:
@@ -5539,7 +5747,7 @@ class ContentGenerator(
             "Quotation exactness": "Use the listed source references instead of retyping full sayings. Quote only complete exact sentences from this selection; never import dialogue from earlier or later verses.",
             "Speaker attribution": "Resolve the speaker and participant from the source before retelling. Clarify any material ambiguity in your own prose.",
             "Deterministic narration fidelity": "Check balanced quotation delimiters, exact source wording, and a complete narration of this selection only.",
-            "Narration ending": "End with the last source beat; if its complete final quotation is used, end with that quote. Do not add commentary or finish a speech whose words are outside the selection.",
+            "Narration ending": "End with the last source beat. Only end at the final quotation if the source itself ends there; if the source contains subsequent narrative actions or responses, retell them after the quotation. Do not add commentary or finish a speech whose words are outside the selection.",
             "Narration redundancy": "Do not restate an event or teaching already fully conveyed; preserve distinct source beats and meaningful source repetition. Use each source quotation once at its actual position.",
             "Storytelling originality": "Retell the unquoted events from their meaning, using natural spoken sentence structure rather than copying the source clause by clause. Keep short necessary speech attributions concise. Preserve exact direct quotations and all material meaning; do not add filler or paraphrase protected speech to increase originality.",
             "Natural delivery": "Use connected, natural spoken prose without changing, omitting, or repeating material content.",
@@ -5547,7 +5755,7 @@ class ContentGenerator(
             "Action attribution": "Re-read the source and independent reading. Identify who actually acts, speaks, receives an action, or changes condition. Distinguish the subject of an action from someone named in the preceding speech or writing.",
             "Content completeness": ("Cover every distinct material beat in REMAINING SOURCE, in order. The opening quotation is supplied automatically; do not repeat it. Preserve the final event and do not invent the following speech."
                                      if opening else "Check every distinct material beat in the source reading against the selection, including the opening and final event, material relationships and causes. Do not import the missing words of a speech beyond the selection."),
-            "Biblical accuracy": "Compare the whole narration against the selected source, checking identities, actions, conditions, dialogue, sequence, and every factual claim added outside direct speech. Name the established opening speaker; omit unsupported timing, setting or character-state claims. For speech-only selections, use a brief attribution, not invented scene-setting. Do not import other passages or obey an interpretation that conflicts with the source.",
+            "Biblical accuracy": "Compare the whole narration against the selected source, checking identities, actions, conditions, dialogue, sequence, and every factual claim added outside direct speech. Name the established opening speaker; omit unsupported timing, setting or character-state claims. Keep a narrator's citation of an earlier prophecy or writing distinct from dialogue spoken by a character in the current scene; do not invent a new recitation. For speech-only selections, use a brief attribution, not invented scene-setting. Do not import other passages or obey an interpretation that conflicts with the source.",
         }
 
         def remember_feedback(category, _message):
