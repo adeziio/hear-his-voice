@@ -16,7 +16,9 @@
         "video_model": {
             "provider": "snapgenai",
             "snapgenai": {
-                "models": ["muse", "grok-lite"],
+                "models": [
+                    "muse"
+                ],
                 "duration": "10s",
                 "headless": false,
                 "attach_to_existing_chrome": true,
@@ -43,6 +45,12 @@
                 "login_submit_selector": "",
                 "muse": {
                     "base_url": "https://snapgen.ai/app/video-gen/muse",
+                    "aspect_ratio_target": "Portrait (9:16)",
+                    "aspect_ratio_button_selector": "",
+                    "aspect_ratio_timeout_seconds": 15
+                },
+                "muse-2": {
+                    "base_url": "https://snapgen.ai/app/video-gen/muse-2",
                     "aspect_ratio_target": "Portrait (9:16)",
                     "aspect_ratio_button_selector": "",
                     "aspect_ratio_timeout_seconds": 15
