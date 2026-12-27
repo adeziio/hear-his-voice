@@ -23,9 +23,11 @@ from scripture.segmenter import (
 # is cut into consecutive word chunks of up to duration_target x
 # words_per_second words each (build_word_segments enforces the count), and
 # a cut may fall mid-sentence or mid-quotation - always between words, so
-# every word of the narration appears exactly once, in order. A shorter
-# final chunk is fine - the duration is a maximum, never a duration to
-# fill. The default below is only the fallback used when that setting is
+# every word of the narration appears exactly once, in order. A short
+# final fragment may be merged with or rebalanced against its predecessor
+# to avoid a severely accelerated final clip. Only that ending can
+# slightly exceed the normal word budget; narration is never padded.
+# The default below is only the fallback used when that setting is
 # missing or cannot be parsed.
 DEFAULT_SECONDS_PER_VISUAL = 10
 DEFAULT_WORDS_PER_SECOND = 2.9
@@ -37,8 +39,8 @@ def _duration_target_seconds(config):
     config/ai_models.json -> models.video_model.snapgenai (shared
     settings, e.g. "10s").
 
-    The configured clip duration sets the maximum spoken length assigned
-    to one visual segment. The narration is divided into word chunks later,
+    The configured clip duration sets the normal spoken-length budget
+    for each visual segment. The narration is divided into word chunks later,
     so a cut may fall mid-sentence. The value comes from configuration,
     never from a hardcoded constant;
     DEFAULT_SECONDS_PER_VISUAL is only the fallback used when the setting
@@ -95,14 +97,12 @@ def _words_per_second(config):
 
 def _max_words_per_segment(config):
     """
-    Returns the most words one narration segment may hold.
+    Returns the normal word budget for one narration segment.
 
-    The spoken-length ceiling is duration_target x words_per_second:
-    one clip speaks at most this much, so it is the word budget of one
-    narration segment - the narration is cut into chunks of exactly
-    this many words (except the shorter final chunk) by
-    build_word_segments - and it is the budget the narration prompt
-    tells the writer up front.
+    The word budget is duration_target x words_per_second. The narration
+    is cut into chunks of this many words by build_word_segments, before
+    the minor ending adjustment. It is also the budget the narration
+    prompt tells the writer up front.
 
     Both inputs come from configuration, so the limit changes with the
     configured clip length or speaking rate instead of a hardcoded number.
@@ -1988,9 +1988,9 @@ class ContentGenerator(
         1. tells the passage as original narration, checked against
            the passage itself for fidelity (write_narration),
         2. cuts that narration into word-count visual segments - the
-           ceiling comes from duration_target x words_per_second, and
-           code guarantees exact narration coverage and the word count
-           (build_segments),
+           budget comes from duration_target x words_per_second, and
+           code preserves exact narration coverage, adjusting only a short
+           final fragment (build_segments),
         3. asks the AI for one SnapGenAI prompt per narration segment,
            each shown the narration immediately before and after it so
            the prompt fits that exact moment of the story,
@@ -2044,22 +2044,83 @@ class ContentGenerator(
             if str(value).strip()
         )
 
+    def _rebalance_final_segments(self, segments, word_budget):
+        """Avoid tiny ending clips without changing ordinary word-count cuts.
+
+        Use roughly one-third of a normal clip as the minimum useful
+        ending and allow up to one-fifth extra words when merging the
+        final pair. If the pair is too long to merge, move the boundary
+        between those two clips, preferring a natural punctuation pause.
+        These proportions scale with the configured clip duration/rate.
+        """
+        if len(segments) < 2:
+            return segments
+
+        previous, final = (segment.split() for segment in segments[-2:])
+        minimum = max(1, (word_budget + 2) // 3)
+        if not previous or not final or len(final) >= minimum:
+            return segments
+
+        def terminal_mark(word):
+            return word.rstrip("”’\"')]}")[-1:]
+
+        # Preserve a separately started and completed sentence when the
+        # punctuation clearly supports it, but never a one-word tail.
+        if (len(final) > 1
+                and terminal_mark(previous[-1]) in (".", "?", "!")
+                and final[0].lstrip("“‘\"'([{")[:1].isupper()
+                and terminal_mark(final[-1]) in (".", "?", "!")):
+            return segments
+
+        combined = previous + final
+        merge_limit = word_budget + word_budget // 5
+        if len(combined) <= merge_limit:
+            ending = [" ".join(combined)]
+        else:
+            # Both clips must retain meaningful spoken lengths without
+            # exceeding the usual budget. Prefer a sentence boundary,
+            # then a clause pause, then a balanced word-count split.
+            lower = max(minimum, len(combined) - word_budget)
+            upper = min(word_budget, len(combined) - minimum)
+            if lower > upper:
+                return segments
+
+            def boundary_score(index):
+                # Strip closing quotation marks only for punctuation
+                # inspection; the original words themselves stay intact.
+                mark = terminal_mark(combined[index - 1])
+                pause = 3 if mark in (".", "?", "!") else (
+                    2 if mark in (";", ":", "—", "–") else
+                    1 if mark == "," else 0
+                )
+                return pause, -abs(2 * index - len(combined))
+
+            cut = max(range(lower, upper + 1), key=boundary_score)
+            ending = [" ".join(combined[:cut]), " ".join(combined[cut:])]
+
+        adjusted = list(segments[:-2]) + ending
+        self.log(
+            f"Adjusted final visual segments: {len(previous)} + {len(final)} "
+            f"words -> {' + '.join(str(len(segment.split())) for segment in ending)} "
+            f"words (normal budget {word_budget})."
+        )
+        return adjusted
+
     def build_segments(
         self,
         scripture
     ):
         """
         Cuts the generated narration into visual segments: consecutive
-        word chunks of up to the configured word ceiling
+        word chunks using the configured word budget
         (duration_target x words_per_second), so each chunk gets
         exactly one SnapGenAI prompt and one clip.
 
         The cut falls between words - it may land mid-sentence or
-        mid-quotation, which is intentional: grouping is strictly by
-        spoken length, never by punctuation. Every word of the
-        narration appears exactly once, in order; a shorter final
-        chunk is fine and is never padded - the duration is a
-        ceiling, never a duration to fill.
+        mid-quotation, which is intentional for ordinary clips. Every
+        word of the narration appears exactly once, in order. Only a
+        disproportionately short final chunk is merged or rebalanced
+        with its predecessor; no narration is padded or rewritten.
 
         The visual prompts receive the full passage and the full
         narration as context, so a chunk that starts or ends
@@ -2080,13 +2141,15 @@ class ContentGenerator(
             text,
             max_words_per_segment,
         )
+        segments = self._rebalance_final_segments(segments, max_words_per_segment)
 
         self.log(
             f"{len(segments)} word-chunk visuals for "
             f"{len(text.split())} narration words "
             f"(~{len(text.split()) / max(words_per_second, 0.1):.0f}s, "
-            f"at most {max_words_per_segment} words / "
-            f"{seconds_per_visual:g}s per segment)."
+            f"normal budget {max_words_per_segment} words / "
+            f"{seconds_per_visual:g}s per segment; longest segment "
+            f"{max((len(segment.split()) for segment in segments), default=0)} words)."
         )
 
         return segments
@@ -5323,7 +5386,8 @@ class ContentGenerator(
     def verify_narration_coverage(
         self,
         scripture,
-        narration
+        narration,
+        source_notes="",
     ):
         """Check every material source beat, using exact comparison for a locked opening."""
         source = _narration_review_source(scripture.get("text", ""))
@@ -5345,13 +5409,14 @@ class ContentGenerator(
             if candidate[start - 1:end + 1] != expected:
                 return False, "Opening speech must be the exact first source quotation."
             source = _narration_review_source(opening[1])
+            source_notes = _remaining_source_notes(source_notes, opening[1])
             candidate = candidate[end + 1:].strip()
             if not candidate:
                 return False, "The narration omits the remaining source after the opening speech."
             scope_note = ("The initial continued quotation has already been matched exactly. "
                           "Review only the remaining source and corresponding narration below; "
-                          "do not require earlier or later material. The final reporting sentence is a "
-                          "complete source event; the subsequent speech is outside this selection.\n\n")
+                          "do not require earlier or later material. Determine the actual ending "
+                          "from the remaining source itself.\n\n")
         channel = self.channel_config.get("channel", {})
         name = str(channel.get("name", "Hear His Voice"))
         prompt = (
@@ -5362,9 +5427,23 @@ class ContentGenerator(
             + scope_note
             + "SOURCE PASSAGE - READ FROM FIRST WORD TO LAST\n"
             + source
+            + ("\n\nINDEPENDENT SOURCE READING (advisory):\n"
+               + source_notes + "\nUse these grounded readings to locate material claims "
+               "and causes, but verify them against the source itself; the source "
+               "is authoritative.\n" if source_notes else "")
             + "\n\nNARRATION\n"
             + candidate
             + "\n\n"
+            "Check the direction of every material cause and consequence: a prior "
+            "event that motivates an action is not interchangeable with the purpose "
+            "or hoped-for result of that action. Preserve both the completed event "
+            "and the resulting action when the source explicitly connects them. "
+            "Mentioning an intention, hope, or request does not establish that an "
+            "event already occurred. Do not treat a final explanatory sentence or "
+            "clause as optional background merely because the main action was "
+            "described earlier. Check all material claims in the actual last "
+            "source sentence, including its stated cause and consequence, against "
+            "the narration. Accept faithful paraphrases, not inferred missing events.\n\n"
             "Make an internal ordered inventory of the passage's essential "
             "events, statements, testimony, identities, relationships, and "
             "stated purposes. Check the beginning, middle, and ending of the "
@@ -5403,8 +5482,12 @@ class ContentGenerator(
             "the narration is not an omission.\n\n"
             "RETURN exactly one JSON object with: accurate (boolean) and "
             "issues (string). Set accurate=true only when all material parts "
-            "are represented in the correct order. When false, list the exact "
-            "omitted part(s) and what must be restored.\n"
+            "are represented in the correct order and their meaning is preserved. "
+            "When false, list the exact omitted or materially changed part(s) and "
+            "what must be restored. When true, use issues for a brief audit note "
+            "identifying the actual final source claim(s) and the corresponding "
+            "narration wording that conveys them. Do not cite an earlier event "
+            "as the ending if material source content follows it.\n"
         )
 
         try:
@@ -5425,10 +5508,15 @@ class ContentGenerator(
         if not isinstance(verdict, dict) or not isinstance(verdict.get("accurate"), bool):
             return False, "The completeness check did not return an explicit boolean verdict."
 
+        issues = str(verdict.get("issues") or "").strip()
+        self.log(
+            "Narration completeness review: "
+            + ("passed" if verdict["accurate"] else "rejected")
+            + ("; " + " ".join(issues.split()) if issues else "")
+        )
         if verdict["accurate"]:
             return True, ""
 
-        issues = str(verdict.get("issues") or "").strip()
         return False, issues or "The narration omits material content from the source passage."
 
 
@@ -5487,12 +5575,13 @@ class ContentGenerator(
         else:
             complete, coverage_issues = self.verify_narration_coverage(
                 scripture,
-                narration
+                narration,
+                source_notes,
             )
         if not complete:
             if _opening_continued_speech(scripture.get("text", "")):
                 self.log("Rejected assembled narration (coverage): " + narration)
-            return False, coverage_issues
+            return False, "Narration coverage: " + coverage_issues
 
         # The leading speech is supplied verbatim with a neutral attribution.
         # Verify that exact prefix, rather than asking the model to invent the
@@ -5753,8 +5842,9 @@ class ContentGenerator(
             "Natural delivery": "Use connected, natural spoken prose without changing, omitting, or repeating material content.",
             "Storytelling verification": "Check originality, natural delivery, and absence of substantial redundancy independently.",
             "Action attribution": "Re-read the source and independent reading. Identify who actually acts, speaks, receives an action, or changes condition. Distinguish the subject of an action from someone named in the preceding speech or writing.",
-            "Content completeness": ("Cover every distinct material beat in REMAINING SOURCE, in order. The opening quotation is supplied automatically; do not repeat it. Preserve the final event and do not invent the following speech."
-                                     if opening else "Check every distinct material beat in the source reading against the selection, including the opening and final event, material relationships and causes. Do not import the missing words of a speech beyond the selection."),
+            "Content completeness": (("Cover every distinct material beat in REMAINING SOURCE, in order. The opening quotation is supplied automatically; do not repeat it."
+                                      if opening else "Check every distinct material beat in the source reading against the selection, including the opening and final event, material relationships and causes.")
+                                     + " Preserve stated causes and their consequences, including those in the final explanatory sentence. Distinguish a completed event that motivates a later action from an intended or hoped-for outcome. Do not import the words of a speech beyond the selection."),
             "Biblical accuracy": "Compare the whole narration against the selected source, checking identities, actions, conditions, dialogue, sequence, and every factual claim added outside direct speech. Name the established opening speaker; omit unsupported timing, setting or character-state claims. Keep a narrator's citation of an earlier prophecy or writing distinct from dialogue spoken by a character in the current scene; do not invent a new recitation. For speech-only selections, use a brief attribution, not invented scene-setting. Do not import other passages or obey an interpretation that conflicts with the source.",
         }
 
@@ -6522,6 +6612,11 @@ class ContentGenerator(
         if not current_narration:
             current_narration = self.write_narration(scripture)
             current_segments = self.build_segments({"text": current_narration})
+        elif current_segments:
+            # Also cover precomputed segments supplied by the job caller.
+            current_segments = self._rebalance_final_segments(
+                current_segments, _max_words_per_segment(self.config)
+            )
 
         verify_visuals = bool(
             self.generation_config.get("verify_visuals", True)
