@@ -365,8 +365,21 @@ NARRATION_VERIFICATION_SCHEMA = {
     "properties": {
         "accurate": {"type": "boolean"},
         "issues": {"type": "string"},
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "source_evidence": {"type": "string"},
+                    "narration_evidence": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["missing", "changed"]},
+                    "issue": {"type": "string"},
+                },
+                "required": ["source_evidence", "narration_evidence", "kind", "issue"],
+            },
+        },
     },
-    "required": ["accurate", "issues"],
+    "required": ["accurate", "issues", "findings"],
 }
 
 
@@ -395,7 +408,7 @@ NARRATION_SOURCE_SCHEMA = {
 
 
 # The accuracy review must explicitly compare actual identities, not labels.
-# The coverage review still uses NARRATION_VERIFICATION_SCHEMA unchanged.
+# The coverage review uses NARRATION_VERIFICATION_SCHEMA separately.
 NARRATION_ACCURACY_SCHEMA = {
     "type": "object",
     "properties": {
@@ -1302,6 +1315,58 @@ def _copied_narrative_prose_problem(source_text, narration):
                 "every material event and exact quotation."
             )
     return ""
+
+
+def _unqualified_ordinal_phrases(source, candidate):
+    """Catch an obvious lost ordinal on an otherwise repeated source phrase.
+
+    Limit this to narrator prose and an explicitly determined ordinal + word
+    that is repeated without the ordinal. Allow alternative ordinal wording,
+    numeric forms and plausible paraphrase signals; leave ambiguous cases,
+    reworded nouns and other semantic distinctions to the existing reviewer.
+    This is not a requirement to copy all source qualifiers literally.
+    """
+    prose = _storytelling_prose_comparison(source, candidate)
+    if prose is not None:
+        source, candidate = prose
+    elif _scan_quoted_spans(source)[0]:
+        # Avoid treating a paraphrased quotation as an unqualified prose fact.
+        return []
+
+    ordinals = ("first", "second", "third", "fourth", "fifth", "sixth",
+                "seventh", "eighth", "ninth", "tenth")
+    cardinals = ("one", "two", "three", "four", "five", "six", "seven",
+                 "eight", "nine", "ten")
+    words = set(_normalize_words(candidate))
+    determiners = r"(?:the|a|an|this|that|his|her|their|our|your|its)"
+    pattern = (rf"\b{determiners}\s+({'|'.join(ordinals)})\s+([a-z]+)\b")
+    missing = []
+    for match in re.finditer(pattern, source, flags=re.IGNORECASE):
+        ordinal, head = (word.lower() for word in match.groups())
+        # A different expression of the event is a semantic question, not
+        # evidence of deletion. Skip determiners followed by a function word.
+        if head in {"of", "to", "and", "or", "who", "that", "which", "in", "on",
+                    "for", "was", "is", "at", "from", "with"}:
+            continue
+        if not re.search(rf"\b{determiners}\s+{re.escape(head)}\b",
+                         candidate, flags=re.IGNORECASE):
+            continue
+        index = ordinals.index(ordinal)
+        number = index + 1
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(number, "th")
+        equivalent = {ordinal, cardinals[index], str(number), f"{number}{suffix}"}
+        if ordinal == "first":
+            equivalent.update({"initial", "inaugural", "earliest", "original",
+                               "opening", "beginning", "began", "started", "start",
+                               "before", "previously", "never"})
+        else:
+            equivalent.update({"next", "again", "another", "following", "after",
+                               "later", "subsequent", "last", "final", cardinals[index - 1]})
+        # Be conservative: possible paraphrases anywhere in the narrator prose
+        # defer the decision to the semantic reviewer rather than forcing wording.
+        if not words.intersection(equivalent):
+            missing.append(match.group(0))
+    return list(dict.fromkeys(missing))
 
 
 def _remaining_source_notes(source_notes, body_source):
@@ -4442,7 +4507,11 @@ class ContentGenerator(
             "changes of condition from the first words to the last. Identify who "
             "speaks, acts, receives an action, or undergoes each change. Resolve "
             "pronouns and possessives across sentences using relationships, age/life "
-            "stage, and established conditions. A person named in a quotation or "
+            "stage, and established conditions. Resolve the subject of each clause "
+            "from its own source wording: a singular actor remains that person, "
+            "not everyone present or mentioned nearby. Keep the specific possessor "
+            "of each relationship or condition; a plural object or shared circumstance "
+            "does not make an individual action or relationship collective. A person named in a quotation or "
             "written statement is not necessarily the person who performs the next "
             "action. For a recovery or change of condition, identify whose condition "
             "actually changes, rather than guessing from the nearest noun. If the "
@@ -4459,6 +4528,13 @@ class ContentGenerator(
             "not the stage of life or location of a person mentioned or predicted in "
             "the speech. If an immediate context or location is not established, say "
             "that it is unspecified, rather than inferring a place from someone's role. "
+            "If the opening subject is unnamed (a pronoun or a role carried over "
+            "from earlier context), retain that role unless the selected text clearly "
+            "establishes its identity. Do not identify the opening subject with a "
+            "different person introduced later. Preserve explicit family or relational "
+            "status, ordinal qualifiers, and reasons for actions in the reading. "
+            "Keep explicitly stated ordinal qualifiers in the interpretation itself, "
+            "not only in the evidence; do not reduce an ordered occurrence to a generic event. "
             "Do not assign an opening speech to a person who begins speaking only "
             "later in the selection. If it ends before the words of a speech, record "
             "only the introduction. Use clear immediate context only to resolve "
@@ -4494,11 +4570,17 @@ class ContentGenerator(
                 and isinstance(item.get("interpretation"), str) and item["interpretation"].strip()
                 for item in checks
             ):
-                notes = "\n".join(
-                    "- Source: " + " ".join(item["evidence"].split())
-                    + " | Reading: " + " ".join(item["interpretation"].split())
-                    for item in checks
-                )
+                lines = []
+                for item in checks:
+                    evidence = " ".join(item["evidence"].split())
+                    reading = " ".join(item["interpretation"].split())
+                    if _unqualified_ordinal_phrases(evidence, reading):
+                        # Keep the source fact rather than reinforcing a lossy
+                        # interpretation in the writer's advisory reading.
+                        self.log("Source reading omitted an explicit ordinal; retaining the exact source excerpt: " + evidence)
+                        reading = evidence
+                    lines.append("- Source: " + evidence + " | Reading: " + reading)
+                notes = "\n".join(lines)
                 self.log("Narration source interpretation:\n" + notes)
                 return notes
             # Retry the source-only request without inserting invalid model text.
@@ -4594,6 +4676,10 @@ class ContentGenerator(
                 "the first event below. Use natural spoken prose, not a copy of the "
                 "source sentences. Combine related actions where natural. Preserve "
                 "all material events, people, relationships, meanings, and chronology. "
+                "Keep each source action assigned to exactly its original participant(s), "
+                "and each possessive relationship to its original person or group. "
+                "Do not broaden a singular subject to include nearby people. "
+                "Follow the source itself if the interpretation conflicts. "
                 "Explicitly identify the person whose condition changes and distinguish "
                 "that person from the person named in a written statement. End at the "
                 "last event below; do not add the words of any subsequent speech.\n\n"
@@ -4623,11 +4709,8 @@ class ContentGenerator(
             masked_retry = _masked_source_quote_retry(scripture.get("text"))
             if masked_retry:
                 masked, refs = masked_retry
-                # Keep the independent interpretation, not its verbatim source
-                # evidence. The inline tokens are the only dialogue output.
-                readings = [line.partition(" | Reading: ")[2]
-                            for line in source_notes.splitlines()
-                            if " | Reading: " in line]
+                # Supply actual dialogue as read-only context. A lossy summary
+                # of the source is not a second narration to imitate.
                 return (
                     "Write an original, natural, reverent spoken retelling of the "
                     "selected Scripture in JSON with one narration field. This retry "
@@ -4641,7 +4724,15 @@ class ContentGenerator(
                     "Introduce it as the earlier citation, not an invented recitation. "
                     "Write your own connected spoken prose before, between and after tokens "
                     "wherever the source includes narrative events, explicitly "
-                    "identifying speakers, actors, and their relationships. Retell the "
+                    "identifying speakers, actors, and their relationships. Resolve each "
+                    "action from the source itself: keep singular actors singular and "
+                    "group actors intact, and preserve the specific possessor of each "
+                    "relationship. Do not turn a companion or recipient into a co-actor. "
+                    "Keep every explicit causal reason, relationship, condition and "
+                    "ordinal qualifier from the source; do not reduce them to generic "
+                    "events. Write connected past-tense storytelling for past events, "
+                    "not a list of present-tense observations. Report each distinct "
+                    "event once unless the source itself repeats it meaningfully. Retell the "
                     "non-dialogue events from their meaning rather than copying the "
                     "source's clause structure. Short natural speech attributions and "
                     "necessary biblical terms may remain familiar; in a speech-heavy "
@@ -4662,9 +4753,9 @@ class ContentGenerator(
                     "Use curly punctuation in your own prose.\n\n"
                     "REFERENCE: " + scripture["reference"] + " (" + scripture["translation"] + ")\n\n"
                     "AUTHORITATIVE SOURCE WITH INLINE SPEECH TOKENS:\n" + masked + "\n\n"
-                    + ("ORDERED SOURCE INTERPRETATION (advisory; use for meaning and attribution, "
-                       "not as dialogue to copy):\n" + "\n".join("- " + r for r in readings)
-                       + "\n\n" if readings else "")
+                    + "EXACT SOURCE DIALOGUE (read-only context; output ONLY its token):\n"
+                    + "\n".join(token + ": " + quote for token, quote in refs.items())
+                    + "\n\n"
                     + ("CHANNEL RULES:\n" + rules + "\n\n" if rules else "")
                     + ("RETRY REQUIREMENTS (for the expanded narration):\n" + feedback + "\n\n"
                        if feedback else "")
@@ -4718,8 +4809,11 @@ class ContentGenerator(
             "- in mind.\n"
             "Phase 2 - TELL. Tell what you understood as one continuous, "
             "compelling narration that a narrator can read aloud and a "
-            "listener can follow by ear. Use original narration for context, "
-            "transitions, scene-setting, and less-important details. Preserve "
+            "listener can follow by ear. Use consistent past tense for past "
+            "events, not present-tense inventory notes. Use original narration for context, "
+            "transitions, scene-setting, and less-important details. Write connected "
+            "storytelling, not a sequence of sentence-by-sentence notes or a report "
+            "about what the text says. Preserve "
             "iconic, memorable, emotionally important, or theologically "
             "important sayings verbatim from source_text, especially direct "
             "words of Jesus. Preserve the complete relevant saying from "
@@ -4735,7 +4829,9 @@ class ContentGenerator(
             "instead of being trimmed away. Keep the passage's own "
             "agents: whoever the passage says does an action stays the "
             "doer of it - never hand the action to another character "
-            "because that order of events seems tidier. Make the speaker "
+            "because that order of events seems tidier. Preserve the exact set of "
+            "participants in each action: do not expand a singular actor to a group "
+            "or change an individual possessive relationship to a shared one. Make the speaker "
             "and actor explicit whenever a pronoun could refer to more "
             "than one person. Before retelling, resolve each important pronoun "
             "and possessive in the source using the surrounding sentences and the "
@@ -4748,9 +4844,12 @@ class ContentGenerator(
             "from the opening of the passage through its ending; do not "
             "skip an opening statement, identity claim, or stated purpose "
             "just to begin with a later or more familiar event. If the passage "
-            "begins with an unresolved pronoun, preserve that person's action and "
+            "begins with an unresolved pronoun or unnamed role, preserve that person's action and "
             "its consequence; a neutral description or reasonable contextual "
-            "identification is fine. Do not invent a preceding event or transfer "
+            "identification is fine. Do not infer that a later named person is the "
+            "opening subject. Preserve explicitly stated family relationships, existing "
+            "versus future relationship statuses, ordinal distinctions, and the reasons "
+            "for decisions and journeys. Do not invent a preceding event or transfer "
             "the action to a different person. If the passage begins within a speech, "
             "preserve that continuation as speech or clearly attributed indirect narration; "
             "use the source-supported speaker or a neutral attribution if not established. "
@@ -4837,17 +4936,6 @@ class ContentGenerator(
             f"code groups the words into clips afterwards. A short "
             f"ending is never padded."
         )
-
-        if source_notes:
-            prompt += (
-                "\n\nINDEPENDENT SOURCE READING (advisory; the selected passage is authoritative)\n"
-                + source_notes
-                + "\nUse this reading to resolve speakers and participants and preserve the "
-                "ordered material beats. If the opening is a speech, use the established "
-                "speaker and occasion; omit uncertain time or place details. If a reading "
-                "conflicts with the source, follow "
-                "the source, not the reading. Do not narrate its labels or notes."
-            )
 
         prompt += (
             "\n\nWORKED EXAMPLES - OF STYLE, FROM OTHER PASSAGES\n"
@@ -5050,7 +5138,14 @@ class ContentGenerator(
             "action, statement and change of state in the SOURCE before reading its "
             "counterpart in the narration. Follow pronouns and possessives across sentences "
             "using relationships, earlier conditions, life stage, and the sequence of events; the "
-            "nearest mentioned person is not necessarily the subject. Check whose condition "
+            "nearest mentioned person is not necessarily the subject. For each action, "
+            "copy its exact source clause into event before resolving source_actor "
+            "from that clause, not from the candidate or advisory reading. Compare "
+            "the full set of actual actors: a singular actor is not equivalent to a "
+            "group containing that actor. A companion, recipient or plural object "
+            "does not establish a shared action. Check each source possessive as well: "
+            "changing who holds an explicit relationship is a material factual error "
+            "even if the same people are mentioned. Check whose condition "
             "actually changes and distinguish a person named in speech or writing from "
             "the person who performs the next action. Then identify the "
             "participant the NARRATION literally assigns that same event to. Do not silently "
@@ -5063,10 +5158,12 @@ class ContentGenerator(
             "for each action, who receives it, "
             "and the relationships between them. Reject a material change of agency, "
             "not a plausible description of how an established action is carried out. "
-            "If an opening pronoun has no explicit antecedent in this passage, "
+            "If an opening pronoun or unnamed role has no explicit antecedent in this passage, "
             "do not assume it refers to a later named person. Accept a neutral "
             "description or reasonable contextual identification consistent with "
-            "the supplied text. Do not require an identity not established here.\n"
+            "the supplied text. Do not require an identity not established here. "
+            "Preserve stated relationships and their status, not merely the identities "
+            "of the participants; a promised future relationship is not an established one.\n"
             "- Conditions: is every condition a request or statement "
             "carries kept with it - 'if it is you', 'if you will' - "
             "instead of being trimmed away? A dropped condition that "
@@ -5123,11 +5220,14 @@ class ContentGenerator(
             "conflict or unsupported material claim; empty only when this check passes. "
             "This verdict is enforced independently of accurate and actor_checks.\n"
             "- \"actor_checks\": a nonempty ordered array of objects, each with event "
-            "(a short description of the material action, saying, or change of state), "
+            "(an exact consecutive source clause describing the material action, "
+            "saying, or change of state; never a description copied from the candidate), "
             "source_actor (the resolved source participant), and narration_actor (the "
             "participant actually assigned by the narration), and same_identity (boolean). "
             "Set same_identity=true when the two labels refer to the same actual person "
-            "or group, even when the names, titles, roles, or pronouns differ. Set it false "
+            "or identical group of people, even when the names, titles, roles, or "
+            "pronouns differ. Set it false for adding or removing a material co-actor, "
+            "including assigning a singular action to a group. Set it false "
             "for a different actual participant, a missing material participant, or a "
             "materially ambiguous narration. A genuinely unspecified source identity may "
             "be retained as a neutral role; do not invent or demand a name. Include all "
@@ -5390,6 +5490,7 @@ class ContentGenerator(
         source_notes="",
     ):
         """Check every material source beat, using exact comparison for a locked opening."""
+        self._coverage_retry_evidence = []
         source = _narration_review_source(scripture.get("text", ""))
         candidate = str(narration or "").strip()
         opening = _opening_continued_speech(scripture.get("text", ""))
@@ -5417,6 +5518,17 @@ class ContentGenerator(
                           "Review only the remaining source and corresponding narration below; "
                           "do not require earlier or later material. Determine the actual ending "
                           "from the remaining source itself.\n\n")
+        # Use the reader's grounded source excerpts, not its paraphrased
+        # interpretations. The latter can omit material claims and bias approval.
+        source_anchors = [
+            line.partition(" | Reading: ")[0][len("- Source: "):]
+            for line in source_notes.splitlines()
+            if line.startswith("- Source: ") and " | Reading: " in line
+        ]
+        # Complete matching quotations are already verified by Python; keep
+        # them visible for speaker/context checks, not subjective word checks.
+        exact_speech = [quote for quote in _source_quote_references(source).values()
+                        if source.count(quote) == 1 and candidate.count(quote) == 1]
         channel = self.channel_config.get("channel", {})
         name = str(channel.get("name", "Hear His Voice"))
         prompt = (
@@ -5427,14 +5539,22 @@ class ContentGenerator(
             + scope_note
             + "SOURCE PASSAGE - READ FROM FIRST WORD TO LAST\n"
             + source
-            + ("\n\nINDEPENDENT SOURCE READING (advisory):\n"
-               + source_notes + "\nUse these grounded readings to locate material claims "
-               "and causes, but verify them against the source itself; the source "
-               "is authoritative.\n" if source_notes else "")
+            + ("\n\nEXACT SOURCE ANCHORS (not interpretations):\n"
+               + "\n".join("- " + anchor for anchor in source_anchors)
+               + "\nCompare each excerpt to the actual narration, including every "
+               "material subordinate clause and qualifier. A main action alone does "
+               "not establish coverage of its reasons, relationships, or title. "
+               "Also check the entire source; the anchors are not exhaustive.\n"
+               if source_anchors else "")
             + "\n\nNARRATION\n"
             + candidate
             + "\n\n"
-            "Check the direction of every material cause and consequence: a prior "
+            + ("PYTHON-VERIFIED EXACT SPEECH (already present verbatim in both texts):\n"
+               + "\n".join(exact_speech)
+               + "\nDo not report any words of these complete quotations as absent or paraphrased. "
+               "Their speakers and surrounding actions still need semantic review.\n\n"
+               if exact_speech else "")
+            + "Check the direction of every material cause and consequence: a prior "
             "event that motivates an action is not interchangeable with the purpose "
             "or hoped-for result of that action. Preserve both the completed event "
             "and the resulting action when the source explicitly connects them. "
@@ -5451,11 +5571,22 @@ class ContentGenerator(
             "passage or skips an opening claim or purpose is incomplete, even "
             "if everything it does include is accurate. Preserve claims that "
             "establish who someone is, why an action is done, or what a "
-            "testimony declares. When the passage starts with a pronoun whose "
-            "antecedent is not stated, check the action and its consequence, "
-            "not an identity that must be inferred from an earlier passage. "
-            "A neutral description or reasonable contextual identification "
-            "is not an omission. Check whether an important cause, relationship, or "
+            "testimony declares. Read the whole source sentence, including its "
+            "subordinate clauses: preserving a named actor and main action alone "
+            "does not establish completeness. Keep explicit lineage or family "
+            "relationships, current versus intended relationship status, ordinal "
+            "qualifiers, and stated reasons for destinations and decisions. A "
+            "changed relationship or causal direction is a material failure. "
+            "Preserve the source subject of each material action and the original "
+            "possessor of explicit relationships. Changing an individual to a group "
+            "that includes that individual is still a changed claim. Compare the "
+            "actual source clause, not an advisory interpretation or candidate summary. "
+            "When the opening subject is a pronoun or unnamed role whose identity "
+            "is not established in the selection, check the action and circumstance, "
+            "not an identity from an earlier passage. Never require an unnamed "
+            "opening subject to be identified as a person introduced later. "
+            "A neutral description or reasonable contextual identification is not "
+            "an omission. Check whether an important cause, relationship, or "
             "circumstance is lost in a way that materially changes the story or meaning. "
             "Check distinct events separately, including whether a completed act "
             "is actually narrated rather than only sought or intended; preserve the "
@@ -5480,44 +5611,94 @@ class ContentGenerator(
             "a report that someone spoke or prophesied, require that event, not any "
             "words absent from the supplied selection. An event already present in "
             "the narration is not an omission.\n\n"
-            "RETURN exactly one JSON object with: accurate (boolean) and "
-            "issues (string). Set accurate=true only when all material parts "
+            "RETURN exactly one JSON object with accurate (boolean), issues (string), "
+            "and findings (array). Set accurate=true only when all material parts "
             "are represented in the correct order and their meaning is preserved. "
-            "When false, list the exact omitted or materially changed part(s) and "
-            "what must be restored. When true, use issues for a brief audit note "
-            "identifying the actual final source claim(s) and the corresponding "
-            "narration wording that conveys them. Do not cite an earlier event "
-            "as the ending if material source content follows it.\n"
+            "For each real omission or change, put one finding in the array: "
+            "source_evidence (copy the exact consecutive source clause containing "
+            "the missing or changed claim, not a proposed rewrite), narration_evidence "
+            "(copy the closest exact consecutive narration excerpt, or empty only if "
+            "the claim has no corresponding narration), kind ('missing' for an absent "
+            "claim, 'changed' for a material change in meaning), and issue (explain "
+            "the gap in meaning, not a preference for source wording). Check both "
+            "excerpts against the actual texts before reporting a finding. Do not "
+            "report a source clause as missing if its words or meaning are present. "
+            "If all material claims are present, return findings=[] and use issues "
+            "for a concrete audit citing corresponding narration words for the opening, "
+            "important middle relationships, causal clauses, ordinal qualifiers, and "
+            "the actual final source event. A generic assurance is not an audit. Do not invent an "
+            "identity or missing event to populate findings.\n"
         )
 
-        try:
-            response = self.llm.generate(
-                prompt,
-                response_format=NARRATION_VERIFICATION_SCHEMA
-            )
-        except Exception as error:
-            raise ContentGenerationError(
-                f"Narration completeness verification could not run: {error}"
-            ) from error
+        source_flat = " " + " ".join(_normalize_words(source)) + " "
+        candidate_flat = " " + " ".join(_normalize_words(candidate)) + " "
+        retry = ""
+        while True:
+            try:
+                response = self.llm.generate(prompt + retry, response_format=NARRATION_VERIFICATION_SCHEMA)
+            except Exception as error:
+                raise ContentGenerationError(f"Narration completeness verification could not run: {error}") from error
+            try:
+                verdict = self.parse_direction(response)
+            except ContentGenerationError:
+                verdict = None
 
-        try:
-            verdict = self.parse_direction(response)
-        except ContentGenerationError:
-            return False, "The completeness check returned no parseable verdict."
+            findings = verdict.get("findings") if isinstance(verdict, dict) else None
+            accurate = verdict.get("accurate") if isinstance(verdict, dict) else None
+            if accurate is True and findings == []:
+                # A generic positive verdict must not override a high-confidence
+                # deletion of an explicit ordinal from an otherwise retained fact.
+                missing_ordinals = _unqualified_ordinal_phrases(source, candidate)
+                if missing_ordinals:
+                    self._coverage_retry_evidence = missing_ordinals
+                    issues = ("The narration is missing an explicit source ordinal "
+                              "qualifier in: " + "; ".join(missing_ordinals)
+                              + ". Preserve the ordering in natural wording.")
+                    self.log("Narration completeness review: rejected; " + issues)
+                    return False, issues
+                issues = str(verdict.get("issues") or "").strip()
+                self.log("Narration completeness review: passed" + ("; " + " ".join(issues.split()) if issues else ""))
+                return True, ""
 
-        if not isinstance(verdict, dict) or not isinstance(verdict.get("accurate"), bool):
-            return False, "The completeness check did not return an explicit boolean verdict."
+            grounded = []
+            if accurate is False and isinstance(findings, list):
+                for item in findings:
+                    if not isinstance(item, dict):
+                        continue
+                    evidence = str(item.get("source_evidence") or "").strip()
+                    narration_evidence = str(item.get("narration_evidence") or "").strip()
+                    kind = item.get("kind")
+                    issue = str(item.get("issue") or "").strip()
+                    words = _normalize_words(evidence)
+                    target_words = _normalize_words(narration_evidence)
+                    if not words or not issue or kind not in ("missing", "changed"):
+                        continue
+                    phrase = " " + " ".join(words) + " "
+                    if phrase not in source_flat:
+                        continue
+                    if narration_evidence and (not target_words or " " + " ".join(target_words) + " " not in candidate_flat):
+                        continue
+                    if (kind == "missing" and phrase in candidate_flat) or (kind == "changed" and not target_words):
+                        continue
+                    grounded.append((evidence, issue))
+            if grounded:
+                # Feed back only Scripture evidence, never an unverified reviewer
+                # interpretation or an alleged missing quotation verbatim diagnosis.
+                self._coverage_retry_evidence = list(dict.fromkeys(evidence for evidence, _ in grounded))
+                issues = "; ".join(f"{issue} (source: {evidence})" for evidence, issue in grounded)
+                self.log("Narration completeness review: rejected; " + " ".join(issues.split()))
+                return False, issues
 
-        issues = str(verdict.get("issues") or "").strip()
-        self.log(
-            "Narration completeness review: "
-            + ("passed" if verdict["accurate"] else "rejected")
-            + ("; " + " ".join(issues.split()) if issues else "")
-        )
-        if verdict["accurate"]:
-            return True, ""
-
-        return False, issues or "The narration omits material content from the source passage."
+            # A malformed or textually contradicted finding does not establish a
+            # narration failure. Recheck this same draft; never accept it by default.
+            self.log("Narration completeness reviewer returned ungrounded or inconsistent evidence; rechecking the same narration.")
+            retry = ("\n\nRECHECK: Your prior verdict was structurally inconsistent or did not supply "
+                     "grounded evidence for a material omission or change. Copy actual consecutive "
+                     "excerpts from the source and narration. A clause already present verbatim "
+                     "cannot be missing. If its meaning or attribution is changed, label that "
+                     "finding 'changed' and cite the actual altered narration context. Do not "
+                     "infer a missing name for an unnamed subject. If the source is complete, "
+                     "return accurate=true and findings=[].")
 
 
     def verify_narration(
@@ -5542,6 +5723,15 @@ class ContentGenerator(
         )
         if deterministic_issues:
             return False, "\n".join(deterministic_issues)
+
+        # Do not allow a draft to evade exact-dialogue verification by removing
+        # all direct quotations from a passage whose speech is fully mappable.
+        if (_masked_source_quote_retry(scripture.get("text", ""))
+                and not _scan_quoted_spans(narration)[0]):
+            return False, ("Quotation completeness: the selected passage contains complete "
+                           "source dialogue but the narration has replaced all of it "
+                           "with indirect reports. Preserve the exact source speech "
+                           "using its quotation references.")
 
         ending_problem = _terminal_quote_ending_problem(scripture.get("text", ""), narration)
         originality_problem = _copied_narrative_prose_problem(scripture.get("text", ""), narration)
@@ -5591,7 +5781,9 @@ class ContentGenerator(
         opening = _opening_continued_speech(scripture.get("text", ""))
         accuracy_scripture = scripture
         accuracy_narration = narration
-        accuracy_notes = source_notes
+        # The mixed-passage reviewer must resolve participants against actual
+        # Scripture, not the same possibly mistaken paraphrase as the writer.
+        accuracy_notes = source_notes if whole_speech or opening else ""
         if opening:
             prefix = "The words continued: " + repair_quote_spacing_and_terminal_punctuation(
                 " ".join(normalize_typographic_punctuation(opening[0]).split())
@@ -5812,8 +6004,8 @@ class ContentGenerator(
         self.log("Writing the narration...")
         # Keep independent requirements across retries, but never inject rejected
         # quotations or a reviewer's possibly mistaken source interpretation into
-        # the writer. The original diagnostics remain in the logs. The independent
-        # source reading supplies passage-specific guidance without candidate bias.
+        # the mixed-passage writer. The reading remains available for exact
+        # coverage anchors, the special speech paths, and diagnostic logs.
         source_notes = self.review_narration_source(scripture) if verify else ""
         whole_speech = _whole_source_speech(scripture.get("text", ""))
         self._whole_speech_context = (
@@ -5828,6 +6020,7 @@ class ContentGenerator(
         if opening:
             self.log("Narration uses exact continued opening speech with neutral attribution; writing remaining story only.")
         feedback_by_category = {}
+        coverage_evidence_history = []
         retry_requirements = {
             "Response format": "Return a complete JSON object with one nonempty narration field.",
             "Quotation references": ("Use only the inline source tokens, once each at their actual source position. Do not type their literal words or duplicate them." if opening else "Use only source quotation references shown in the prompt, without enclosing marks. If uncertain, copy complete source sentences exactly instead of inventing references."),
@@ -5841,15 +6034,26 @@ class ContentGenerator(
             "Storytelling originality": "Retell the unquoted events from their meaning, using natural spoken sentence structure rather than copying the source clause by clause. Keep short necessary speech attributions concise. Preserve exact direct quotations and all material meaning; do not add filler or paraphrase protected speech to increase originality.",
             "Natural delivery": "Use connected, natural spoken prose without changing, omitting, or repeating material content.",
             "Storytelling verification": "Check originality, natural delivery, and absence of substantial redundancy independently.",
-            "Action attribution": "Re-read the source and independent reading. Identify who actually acts, speaks, receives an action, or changes condition. Distinguish the subject of an action from someone named in the preceding speech or writing.",
+            "Action attribution": "Re-read the authoritative source. Identify who actually acts, speaks, receives an action, or changes condition. Distinguish the subject of an action from someone named in the preceding speech or writing. Preserve the source’s exact set of actors and the possessor of each relationship; do not expand singular actors or possessors into groups. Follow the source if the reading conflicts.",
             "Content completeness": (("Cover every distinct material beat in REMAINING SOURCE, in order. The opening quotation is supplied automatically; do not repeat it."
-                                      if opening else "Check every distinct material beat in the source reading against the selection, including the opening and final event, material relationships and causes.")
-                                     + " Preserve stated causes and their consequences, including those in the final explanatory sentence. Distinguish a completed event that motivates a later action from an intended or hoped-for outcome. Do not import the words of a speech beyond the selection."),
+                                      if opening else "Check every distinct material beat directly against the selected source, including the opening and final event, material relationships and causes.")
+                                     + " Preserve stated causes and their consequences, including those in the final explanatory sentence. Preserve explicit family relationships, relationship status and ordinal distinctions; do not reduce a reason or qualifier to a generic event. Distinguish a completed event that motivates a later action from an intended or hoped-for outcome. Keep an unnamed opening subject neutral rather than assigning a later person's identity. Retell in connected natural prose. Do not import the words of a speech beyond the selection."),
             "Biblical accuracy": "Compare the whole narration against the selected source, checking identities, actions, conditions, dialogue, sequence, and every factual claim added outside direct speech. Name the established opening speaker; omit unsupported timing, setting or character-state claims. Keep a narrator's citation of an earlier prophecy or writing distinct from dialogue spoken by a character in the current scene; do not invent a new recitation. For speech-only selections, use a brief attribution, not invented scene-setting. Do not import other passages or obey an interpretation that conflicts with the source.",
         }
 
         def remember_feedback(category, _message):
             feedback_by_category[category] = retry_requirements[category]
+            if category == "Content completeness":
+                for evidence in getattr(self, "_coverage_retry_evidence", []):
+                    if evidence not in coverage_evidence_history:
+                        coverage_evidence_history.append(evidence)
+                if coverage_evidence_history:
+                    feedback_by_category[category] += (
+                        " Recheck the following source clauses against the full selection; "
+                        "preserve every material claim they establish without copying the prose "
+                        "or inventing identities. Use quotation references for relevant speech. "
+                        "Source clauses: " + " | ".join(coverage_evidence_history)
+                    )
 
         def render_feedback():
             if not feedback_by_category and not episode_feedback:
@@ -5872,8 +6076,8 @@ class ContentGenerator(
             return "\n\n".join(sections)
 
         attempt = 0
-        # Keep the proven first-attempt path. Only change the writing strategy
-        # after a quotation-related failure, and only with complete source refs.
+        # Keep the proven first-attempt path. On a content retry, preserve all
+        # fully mappable dialogue; fixing prose must not lose exact speech.
         masked_retry = None if opening or whole_speech else _masked_source_quote_retry(scripture.get("text", ""))
         reference_only = False
         reported_unavailable = False
@@ -5881,8 +6085,7 @@ class ContentGenerator(
         while True:
             attempt += 1
             if not opening and not whole_speech and not reference_only and any(
-                category.startswith("Quotation ") or category == "Deterministic narration fidelity"
-                for category in feedback_by_category
+                category != "Response format" for category in feedback_by_category
             ):
                 if masked_retry:
                     reference_only = True
@@ -5893,7 +6096,10 @@ class ContentGenerator(
             prompt = self.build_narration_prompt(
                 scripture,
                 feedback=render_feedback(),
-                source_notes=source_notes,
+                # A mixed-passage writer uses the authoritative source itself.
+                # Preserve the independent context for the existing special
+                # speech-only and clipped-opening paths.
+                source_notes=source_notes if whole_speech or opening else "",
                 reference_only=reference_only,
             )
 
@@ -5945,21 +6151,24 @@ class ContentGenerator(
                 remember_feedback("Quotation references", issue + ". Use only the listed references.")
                 self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
                 continue
+            narration = re.sub(reference_pattern, lambda match: quote_references[match.group(0)], narration)
             if reference_only:
-                used_refs = re.findall(reference_pattern, narration)
-                # Check the draft BEFORE expanding the tokens. A reference-only
-                # retry must not reintroduce manually typed dialogue, omit a
-                # speech, duplicate a token, or move it to another story beat.
-                literal_spans, literal_errors = _scan_quoted_spans(
-                    normalize_typographic_punctuation(narration)
-                )
-                if used_refs != list(quote_references) or literal_spans or literal_errors:
-                    issue = ("Reference-only narration must use every listed token exactly once "
-                             "in source order, without manually typed quotations or enclosing marks.")
+                # The output contract is complete exact dialogue in source
+                # order. Accept a literal quote only if it matches the reference
+                # exactly; don't waste a retry on correct text rather than a token.
+                expanded = normalize_typographic_punctuation(narration)
+                spans, errors = _scan_quoted_spans(expanded)
+                outer = [expanded[start - 1:end + 1] for _, start, end in spans
+                         if not any(a < start and b > end for _, a, b in spans)]
+                expected = [normalize_typographic_punctuation(quote)
+                            for quote in quote_references.values()]
+                if errors or outer != expected:
+                    issue = ("Quotation-reference retry must preserve every complete source "
+                             "quotation exactly once in source order. Use the listed tokens "
+                             "without enclosing marks or repeated literal dialogue.")
                     remember_feedback("Quotation references", issue)
                     self.log(f"Narration attempt {attempt} rejected ({issue}) - writing again...")
                     continue
-            narration = re.sub(reference_pattern, lambda match: quote_references[match.group(0)], narration)
             if re.search(r"\bQUOTE_", narration, re.IGNORECASE):
                 issue = "Malformed quotation reference; use the listed [QUOTE_n] syntax."
                 remember_feedback("Quotation references", issue)
@@ -6073,6 +6282,8 @@ class ContentGenerator(
                         remember_feedback(category, message)
                     else:
                         remember_feedback("Storytelling verification", detail)
+            elif str(issues).startswith("Quotation completeness:"):
+                remember_feedback("Quotation completeness", issues)
             elif str(issues).startswith("Action attribution:"):
                 remember_feedback("Action attribution", issues)
             elif str(issues).startswith("Narrator framing:"):
